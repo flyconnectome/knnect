@@ -192,26 +192,9 @@ impl Shard {
         match self.metric {
             Metric::Cosine | Metric::Correlation => {
                 let scores = &mut s.single;
-                scores.fill(0.0);
                 // Scaled first, so that single precision is enough.
                 let scale = own.size as f32;
-                for (c, v) in queries.row(q) {
-                    let w = v * scale;
-                    match &self.columns[c] {
-                        Column::Empty => {}
-                        Column::Dense(d) => {
-                            for (s, x) in scores.iter_mut().zip(d) {
-                                *s += w * x;
-                            }
-                        }
-                        Column::Sparse(ix, d) => {
-                            for (&i, &x) in ix.iter().zip(d) {
-                                // SAFETY: row numbers were created from 0..self.n in `new`.
-                                unsafe { *scores.get_unchecked_mut(i as usize) += w * x };
-                            }
-                        }
-                    }
-                }
+                self.add_shared(queries, q, scores, |v| v * scale, |w, x| w * x);
                 if self.shift.is_empty() && self.metric == Metric::Cosine {
                     for ((d, &x), t) in s.distances.iter_mut().zip(scores.iter()).zip(&self.totals) {
                         *d = (1.0 - x * t.size as f32).max(0.0);
@@ -225,53 +208,46 @@ impl Shard {
             }
             Metric::Euclidean => {
                 let scores = &mut s.double;
-                scores.fill(0.0);
-                for (c, v) in queries.row(q) {
-                    let w = v as f64;
-                    match &self.columns[c] {
-                        Column::Empty => {}
-                        Column::Dense(d) => {
-                            for (s, &x) in scores.iter_mut().zip(d) {
-                                *s += w * x as f64;
-                            }
-                        }
-                        Column::Sparse(ix, d) => {
-                            for (&i, &x) in ix.iter().zip(d) {
-                                unsafe { *scores.get_unchecked_mut(i as usize) += w * x as f64 };
-                            }
-                        }
-                    }
-                }
+                self.add_shared(queries, q, scores, |v| v as f64, |v, x| v * x as f64);
                 for ((d, &x), t) in s.distances.iter_mut().zip(scores.iter()).zip(&self.totals) {
                     *d = (own.size + t.size - 2.0 * x).max(0.0).sqrt() as f32;
                 }
             }
             Metric::Cityblock => {
                 let scores = &mut s.double;
-                scores.fill(0.0);
                 // How much less two shared values add than they would on their own.
-                let less = |v: f64, x: f64| (v - x).abs() - v.abs() - x.abs();
-                for (c, v) in queries.row(q) {
-                    let v = v as f64;
-                    match &self.columns[c] {
-                        Column::Empty => {}
-                        Column::Dense(d) => {
-                            for (s, &x) in scores.iter_mut().zip(d) {
-                                *s += less(v, x as f64);
-                            }
-                        }
-                        Column::Sparse(ix, d) => {
-                            for (&i, &x) in ix.iter().zip(d) {
-                                unsafe { *scores.get_unchecked_mut(i as usize) += less(v, x as f64) };
-                            }
-                        }
-                    }
-                }
+                let less = |v: f64, x: f32| (v - x as f64).abs() - v.abs() - (x as f64).abs();
+                self.add_shared(queries, q, scores, |v| v as f64, less);
                 for ((d, &x), t) in s.distances.iter_mut().zip(scores.iter()).zip(&self.totals) {
                     *d = (own.size + t.size + x).max(0.0) as f32;
                 }
             }
             Metric::Chebyshev => self.chebyshev(queries, q, s),
+        }
+    }
+
+    /// For each candidate, adds up `term` over the columns in which it and the query have values.
+    #[inline]
+    fn add_shared<T: Copy + Default + std::ops::AddAssign>(
+        &self, queries: Rows, q: usize, scores: &mut [T], prepare: impl Fn(f32) -> T, term: impl Fn(T, f32) -> T,
+    ) {
+        scores.fill(T::default());
+        for (c, v) in queries.row(q) {
+            let v = prepare(v);
+            match &self.columns[c] {
+                Column::Empty => {}
+                Column::Dense(d) => {
+                    for (s, &x) in scores.iter_mut().zip(d) {
+                        *s += term(v, x);
+                    }
+                }
+                Column::Sparse(ix, d) => {
+                    for (&i, &x) in ix.iter().zip(d) {
+                        // SAFETY: row numbers were created from 0..self.n in `new`.
+                        unsafe { *scores.get_unchecked_mut(i as usize) += term(v, x) };
+                    }
+                }
+            }
         }
     }
 

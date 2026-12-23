@@ -53,12 +53,12 @@ const DENSITY_FROM: f32 = 0.7;
 const DENSITY_SHIFT: f32 = 0.1;
 
 impl Density {
-    fn new(weight: f32, g: &Graph, distance: &[f32], heads: &[u32], mu: Vec<f32>) -> Self {
+    fn new(weight: f32, g: &Graph, mu: Vec<f32>) -> Self {
         let n = g.ptr.len() - 1;
         let (mut spread, mut sum) = (vec![0f64; n], vec![0f64; n]);
         for i in 0..n {
             for e in g.ptr[i]..g.ptr[i + 1] {
-                let (w, d) = (g.weight[e] as f64, distance[e] as f64);
+                let (w, d) = (g.weight[e] as f64, g.distance[e] as f64);
                 spread[i] += w * d * d;
                 sum[i] += w;
             }
@@ -67,7 +67,6 @@ impl Density {
         let log: Vec<f64> = spread.iter().zip(&sum).map(|(s, m)| (1e-8 + s / m.max(1e-30)).ln()).collect();
         let mean = log.iter().sum::<f64>() / n as f64;
         let deviation = (log.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64).sqrt().max(1e-12);
-        debug_assert_eq!(heads.len(), mu.len());
         Density {
             weight,
             mu,
@@ -121,14 +120,15 @@ impl Density {
     }
 }
 
-struct Rng(u32);
+/// Random numbers that are the same every time (Xorshift).
+pub(crate) struct Rng(u32);
 
 impl Rng {
-    fn new(seed: u32) -> Self {
+    pub(crate) fn new(seed: u32) -> Self {
         Rng(seed.wrapping_mul(0x9E37_79B9) | 1)
     }
     #[inline]
-    fn next(&mut self) -> u32 {
+    pub(crate) fn next(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
@@ -471,8 +471,7 @@ impl Umap {
             }
         }
         let (a, b) = fit_curve(p.min_dist, p.spread);
-        let density = (p.density > 0.0 && n > 1)
-            .then(|| Density::new(p.density, &g, &g.distance, &heads, mu));
+        let density = (p.density > 0.0 && n > 1).then(|| Density::new(p.density, &g, mu));
         Umap {
             density,
             n,

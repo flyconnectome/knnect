@@ -1,7 +1,7 @@
 //! The directions in which rows differ most, found by repeated multiplication with a few
 //! random directions (randomised subspace iteration).
 
-use crate::knn::Rows;
+use crate::{knn::Rows, umap::Rng};
 
 const EXTRA: usize = 12;
 const ROUNDS: usize = 7;
@@ -17,15 +17,8 @@ pub fn pca(rows: Rows, cols: usize, k: usize, seed: u32) -> Vec<f32> {
             mean[c] += v as f64 / n as f64;
         }
     }
-    let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
-    let mut q: Vec<f32> = (0..cols * b)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            (state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
-        })
-        .collect();
+    let mut rng = Rng::new(seed);
+    let mut q: Vec<f32> = (0..cols * b).map(|_| (rng.next() >> 8) as f32 / (1u32 << 23) as f32 - 1.0).collect();
     orthonormalise(&mut q, b);
     let mut y = vec![];
     for round in 0..ROUNDS {
