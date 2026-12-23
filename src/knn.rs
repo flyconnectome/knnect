@@ -150,7 +150,8 @@ impl Shard {
                 across += v * self.shift[c] as f64;
             }
         }
-        // Of the row after the shift.
+        // Of the row after the shift. Rows without a direction, or whose values are all the same for
+        // the correlation, get 0 and with that the distance 1 from all others.
         let (sum, shifted) = (sum - self.shift_sum, square - 2.0 * across + self.shift_square);
         let inverse = |square: f64| if square > 1e-12 * shifted.max(1e-30) { 1.0 / square.sqrt() } else { 0.0 };
         match self.metric {
