@@ -5,4 +5,6 @@
 
 pub mod ffi;
 pub mod knn;
+pub mod pca;
+pub mod tsne;
 pub mod umap;

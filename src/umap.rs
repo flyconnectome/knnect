@@ -12,6 +12,8 @@ pub struct Params {
     pub spread: f32,
     pub epochs: u32,
     pub seed: u32,
+    /// How strongly to keep differences in density (densMAP). 0 for plain UMAP.
+    pub density: f32,
 }
 
 pub struct Umap {
@@ -27,6 +29,96 @@ pub struct Umap {
     epoch: u32,
     epochs: u32,
     rng: Rng,
+    density: Option<Density>,
+}
+
+/// densMAP: also makes groups that are tight in the data tight in the layout. Applies to
+/// the last part of the epochs, as in umap-learn.
+struct Density {
+    weight: f32,
+    /// Strength of each connection, in the order of `Umap::heads`.
+    mu: Vec<f32>,
+    mu_total: f32,
+    /// How spread out each point's neighbours are in the data, standardised.
+    target: Vec<f32>,
+    /// The same in the layout, as of this epoch.
+    now: Vec<f32>,
+    phi: Vec<f32>,
+    mean: f32,
+    deviation: f32,
+    covariance: f32,
+}
+
+const DENSITY_FROM: f32 = 0.7;
+const DENSITY_SHIFT: f32 = 0.1;
+
+impl Density {
+    fn new(weight: f32, g: &Graph, distance: &[f32], heads: &[u32], mu: Vec<f32>) -> Self {
+        let n = g.ptr.len() - 1;
+        let (mut spread, mut sum) = (vec![0f64; n], vec![0f64; n]);
+        for i in 0..n {
+            for e in g.ptr[i]..g.ptr[i + 1] {
+                let (w, d) = (g.weight[e] as f64, distance[e] as f64);
+                spread[i] += w * d * d;
+                sum[i] += w;
+            }
+        }
+        // The graph lists connections in both directions, so one side has them all.
+        let log: Vec<f64> = spread.iter().zip(&sum).map(|(s, m)| (1e-8 + s / m.max(1e-30)).ln()).collect();
+        let mean = log.iter().sum::<f64>() / n as f64;
+        let deviation = (log.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64).sqrt().max(1e-12);
+        debug_assert_eq!(heads.len(), mu.len());
+        Density {
+            weight,
+            mu,
+            mu_total: sum.iter().sum::<f64>() as f32,
+            target: log.iter().map(|x| ((x - mean) / deviation) as f32).collect(),
+            now: vec![0.0; n],
+            phi: vec![0.0; n],
+            mean: 0.0,
+            deviation: 1.0,
+            covariance: 0.0,
+        }
+    }
+
+    fn measure(&mut self, heads: &[u32], tails: &[u32], xy: &[f32], a: f32, b: f32) {
+        self.now.fill(1e-8);
+        self.phi.fill(1e-8);
+        for (&i, &j) in heads.iter().zip(tails) {
+            let (i, j) = (i as usize, j as usize);
+            let (dx, dy) = (xy[2 * i] - xy[2 * j], xy[2 * i + 1] - xy[2 * j + 1]);
+            let d2 = dx * dx + dy * dy;
+            let phi = if d2 > 0.0 { 1.0 / (1.0 + a * fast_pow(d2, b)) } else { 1.0 };
+            for k in [i, j] {
+                self.now[k] += phi * d2;
+                self.phi[k] += phi;
+            }
+        }
+        let n = self.now.len() as f32;
+        for (r, p) in self.now.iter_mut().zip(&self.phi) {
+            *r = (1e-8 + *r / p).ln();
+        }
+        self.mean = self.now.iter().sum::<f32>() / n;
+        let variance = self.now.iter().map(|r| (r - self.mean).powi(2)).sum::<f32>() / n;
+        self.deviation = (variance + DENSITY_SHIFT).sqrt();
+        self.covariance = self.now.iter().zip(&self.target).map(|(r, t)| r * t).sum::<f32>() / (n - 1.0).max(1.0);
+    }
+
+    /// How much to add to the move along connection `e`, per unit of distance.
+    #[inline]
+    fn pull(&self, e: usize, i: usize, j: usize, d2: f32, a: f32, b: f32) -> f32 {
+        let power = fast_pow(d2, b);
+        let phi = 1.0 / (1.0 + a * power);
+        let slope = a * b * power / d2 * phi;
+        let side = |k: usize| {
+            let change = phi / self.phi[k] * ((1.0 - b * (1.0 - phi)) / self.now[k].exp() + slope);
+            let wish = self.target[k]
+                - self.covariance * (self.now[k] - self.mean) / (self.deviation * self.deviation);
+            wish * change
+        };
+        2.0 * self.weight * self.mu_total * (side(i) + side(j))
+            / (self.mu[e] * self.deviation * self.now.len() as f32)
+    }
 }
 
 struct Rng(u32);
@@ -180,15 +272,16 @@ struct Graph {
     ptr: Vec<usize>,
     to: Vec<u32>,
     weight: Vec<f32>,
+    distance: Vec<f32>,
 }
 
 /// Combines "i considers j a neighbour" with the reverse.
-fn symmetric_graph(idx: &[u32], strength: &[f32], n: usize, k: usize, mix: f32) -> Graph {
-    let mut incoming: Vec<Vec<(u32, f32)>> = vec![vec![]; n];
+fn symmetric_graph(idx: &[u32], dist: &[f32], strength: &[f32], n: usize, k: usize, mix: f32) -> Graph {
+    let mut incoming: Vec<Vec<(u32, f32, f32)>> = vec![vec![]; n];
     for i in 0..n {
         for j in i * k..(i + 1) * k {
             if idx[j] != u32::MAX && strength[j] > 0.0 {
-                incoming[idx[j] as usize].push((i as u32, strength[j]));
+                incoming[idx[j] as usize].push((i as u32, strength[j], dist[j]));
             }
         }
     }
@@ -196,14 +289,15 @@ fn symmetric_graph(idx: &[u32], strength: &[f32], n: usize, k: usize, mix: f32) 
         ptr: vec![0],
         to: vec![],
         weight: vec![],
+        distance: vec![],
     };
-    let mut own: Vec<(u32, f32)> = vec![];
+    let mut own: Vec<(u32, f32, f32)> = vec![];
     for i in 0..n {
         own.clear();
         own.extend(
             (i * k..(i + 1) * k)
                 .filter(|&j| idx[j] != u32::MAX && strength[j] > 0.0)
-                .map(|j| (idx[j], strength[j])),
+                .map(|j| (idx[j], strength[j], dist[j])),
         );
         own.sort_unstable_by_key(|e| e.0);
         let other = &incoming[i]; // already ordered, as `i` increased while filling
@@ -212,19 +306,22 @@ fn symmetric_graph(idx: &[u32], strength: &[f32], n: usize, k: usize, mix: f32) 
             let a = own.get(p).map_or(u32::MAX, |e| e.0);
             let b = other.get(q).map_or(u32::MAX, |e| e.0);
             let j = a.min(b);
-            let (mut x, mut y) = (0.0, 0.0);
+            let (mut x, mut y, mut d) = (0.0, 0.0, 0f32);
             if a == j {
                 x = own[p].1;
+                d = own[p].2;
                 p += 1;
             }
             if b == j {
                 y = other[q].1;
+                d = d.max(other[q].2);
                 q += 1;
             }
             let w = mix * (x + y - x * y) + (1.0 - mix) * x * y;
             if w > 0.0 {
                 g.to.push(j);
                 g.weight.push(w);
+                g.distance.push(d);
             }
         }
         g.ptr.push(g.to.len());
@@ -359,21 +456,25 @@ impl Umap {
         let n = idx.len() / k;
         let mut rng = Rng::new(p.seed);
         let strength = memberships(idx, dist, k);
-        let g = symmetric_graph(idx, &strength, n, k, p.mix);
+        let g = symmetric_graph(idx, dist, &strength, n, k, p.mix);
         let xy = spectral_start(&g, &mut rng, 200);
         let top = g.weight.iter().fold(0f32, |a, &b| a.max(b));
-        let (mut heads, mut tails, mut every) = (vec![], vec![], vec![]);
+        let (mut heads, mut tails, mut every, mut mu) = (vec![], vec![], vec![], vec![]);
         for i in 0..n {
             for e in g.ptr[i]..g.ptr[i + 1] {
                 if g.weight[e] * p.epochs as f32 >= top {
                     heads.push(i as u32);
                     tails.push(g.to[e]);
                     every.push(top / g.weight[e]);
+                    mu.push(g.weight[e]);
                 }
             }
         }
         let (a, b) = fit_curve(p.min_dist, p.spread);
+        let density = (p.density > 0.0 && n > 1)
+            .then(|| Density::new(p.density, &g, &g.distance, &heads, mu));
         Umap {
+            density,
             n,
             heads,
             tails,
@@ -402,6 +503,11 @@ impl Umap {
         let now = self.epoch as f32;
         let alpha = 1.0 - now / self.epochs as f32;
         let (a, b) = (self.a, self.b);
+        let late = (now + 1.0) / self.epochs as f32 > DENSITY_FROM;
+        let mut density = self.density.as_mut().filter(|_| late);
+        if let Some(d) = density.as_mut() {
+            d.measure(&self.heads, &self.tails, &self.xy, a, b);
+        }
         let xy = &mut self.xy[..];
         for e in 0..self.heads.len() {
             if self.next[e] > now {
@@ -415,8 +521,13 @@ impl Umap {
             if d2 > 0.0 {
                 let p = fast_pow(d2, b);
                 let g = -2.0 * a * b * p / (d2 * (1.0 + a * p));
-                let mx = alpha * (g * dx).clamp(-4.0, 4.0);
-                let my = alpha * (g * dy).clamp(-4.0, 4.0);
+                let (mut mx, mut my) = ((g * dx).clamp(-4.0, 4.0), (g * dy).clamp(-4.0, 4.0));
+                if let Some(d) = &density {
+                    let g = d.pull(e, i / 2, j / 2, d2, a, b);
+                    mx += (g * dx).clamp(-4.0, 4.0);
+                    my += (g * dy).clamp(-4.0, 4.0);
+                }
+                (mx, my) = (alpha * mx, alpha * my);
                 x += mx;
                 y += my;
                 xy[j] -= mx;
@@ -490,6 +601,7 @@ mod tests {
             spread: 1.0,
             epochs: 300,
             seed: 1,
+            density: 0.0,
         };
         let mut u = Umap::new(&idx, &dist, k as usize, &p);
         assert_eq!(u.step(1000), 300);
