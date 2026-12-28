@@ -20,7 +20,7 @@ Z = knnect.ward(X, indices)                        # a dendrogram, as in SciPy
 | `umap` | A layout that follows umap-learn. Can start from another layout, so that the two can be compared |
 | `ward` | A dendrogram from the table and its neighbours. The best choice in most cases |
 | `average` | A dendrogram from neighbours alone, for example from NBLAST. Splits off outliers first, so cut it at a height and not into a number of clusters |
-| `two_hop` | Connections over one stop in between, keeping the strongest of each neuron |
+| `two_hop` | Connections over one stop in between, keeping the strongest of each neuron. The stops can be other neurons than those it starts from |
 
 The same input always gives the same result, whatever the number of processor cores.
 
@@ -30,11 +30,11 @@ On an Apple M3 Max, for 115,982 neurons from two connectomes and 19,826 columns:
 
 | Step | Time |
 |---|---|
-| `neighbors`, 15 per neuron | 11 s |
+| `neighbors`, 15 per neuron | 6 s |
 | `ward` | 4 s |
 | `average` | 1 s |
 
-`two_hop` for 155,274 neurons and 9.8 million connections takes 3 s.
+`two_hop` for 155,274 neurons and 9.8 million connections takes 1 s.
 
 ## Installation
 

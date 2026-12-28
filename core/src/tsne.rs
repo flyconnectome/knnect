@@ -45,7 +45,7 @@ impl Tree {
         self.child.clear();
         self.point.clear();
         let (mut low, mut high) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
-        for p in xy.chunks_exact(2) {
+        for p in xy.as_chunks::<2>().0 {
             for c in 0..2 {
                 low[c] = low[c].min(p[c]);
                 high[c] = high[c].max(p[c]);
@@ -54,7 +54,7 @@ impl Tree {
         self.corner = (low[0], low[1]);
         self.side = (high[0] - low[0]).max(high[1] - low[1]).max(1e-12) * 1.0001;
         self.add();
-        for p in xy.chunks_exact(2) {
+        for p in xy.as_chunks::<2>().0 {
             self.insert(p[0], p[1], 1.0);
         }
         for i in 0..self.count.len() {
@@ -144,7 +144,7 @@ impl Forces {
         self.tree.build(xy);
         let mut stack = vec![];
         let mut total = 0.0;
-        for (r, out) in out.chunks_exact_mut(4).enumerate() {
+        for (r, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let i = self.from + r;
             let (x, y) = (xy[2 * i], xy[2 * i + 1]);
             let (mut ax, mut ay) = (0f64, 0f64);

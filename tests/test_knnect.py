@@ -42,8 +42,7 @@ def test_neighbors(metric):
     np.testing.assert_allclose(np.take_along_axis(d, indices, axis=1), distances, atol=2e-5, rtol=1e-5)
 
 
-def test_neighbors_over_several_shards():
-    # More rows than fit into one shard
+def test_neighbors_of_many_rows():
     x = sp.random(20_000, 200, density=0.03, random_state=0, format="csr", dtype=np.float32)
     indices, distances = knnect.neighbors(x, k=5)
     some = np.arange(0, 20_000, 397)
@@ -164,6 +163,18 @@ def test_two_hop():
     top = knnect.two_hop(A, keep=5)
     assert (np.diff(top.indptr) <= 5).all()
     np.testing.assert_allclose(np.sort(top.toarray(), axis=1)[:, -5:], np.sort(full, axis=1)[:, -5:], rtol=1e-5)
+
+
+def test_two_hop_through_other_stops():
+    rng = np.random.default_rng(0)
+    A, B = (sp.random(*shape, density=0.2, random_state=rng, format="csr", dtype=np.float32) for shape in ((30, 80), (80, 50)))
+    np.testing.assert_allclose(knnect.two_hop(A, B, keep=50).toarray(), (A @ B).toarray(), rtol=1e-5)
+
+
+def test_umap_sorts_neighbors(planted):
+    indices, distances = knnect.neighbors(planted[0], k=10)
+    backwards = indices[:, ::-1], distances[:, ::-1]
+    np.testing.assert_array_equal(knnect.umap(*backwards, epochs=20), knnect.umap(indices, distances, epochs=20))
 
 
 def test_input_is_not_changed():

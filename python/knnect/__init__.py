@@ -56,19 +56,19 @@ def neighbors(X, k=15, metric="cosine", groups=None, threads=None):
     k = _positive(k, "k")
     X = _rows(X)
     n = X.shape[0]
-    if groups is not None:
-        names, codes = np.unique(np.asarray(groups), return_inverse=True)
-        if codes.shape != (n,):
-            raise ValueError(f"`groups` must have one value for each of the {n:,} rows.")
-        groups = codes.astype(np.uint32), len(names)
+    names, codes = np.unique(np.zeros(n) if groups is None else np.asarray(groups), return_inverse=True)
+    if codes.shape != (n,):
+        raise ValueError(f"`groups` must have one value for each of the {n:,} rows.")
     indices, distances = _knnect.neighbors(
-        *_parts(X), X.shape[1], k, METRICS.index(metric), groups, _threads(threads)
+        *_parts(X), X.shape[1], k, METRICS.index(metric), codes.astype(np.uint32), len(names), _threads(threads)
     )
-    width = k * (groups[1] if groups else 1)
+    width = k * len(names)
     return indices.reshape(n, width), distances.reshape(n, width)
 
 
-def umap(indices, distances, init=None, min_dist=0.1, spread=1.0, epochs=None, seed=42, density=0.0):
+def umap(
+    indices, distances, init=None, min_dist=0.1, spread=1.0, epochs=None, seed=42, density=0.0, mix=1.0
+):
     """Calculate a layout in two dimensions from nearest neighbours.
 
     Follows umap-learn. Layouts are of the same quality, but not identical. The same input and
@@ -84,27 +84,34 @@ def umap(indices, distances, init=None, min_dist=0.1, spread=1.0, epochs=None, s
     min_dist, spread : float
                 How tightly points are packed, as in umap-learn.
     epochs :    int, optional
-                Number of rounds. 500 for up to 10,000 rows and 200 for more by default.
+                Number of rounds. By default 500 for up to 10,000 rows and 200 for more, and 200
+                more with `density`.
     seed :      int
     density :   float
                 How strongly to keep differences in density (densMAP). umap-learn uses 2.
+    mix :       float
+                How to combine "i lists j as a neighbour" with the reverse: 1 if either is enough,
+                as in umap-learn, and 0 if both are needed. bigclust uses 0.5.
 
     Returns
     -------
     (n, 2) array of float32
     """
     indices, distances = _graph(indices, distances)
+    if (distances[:, 1:] < distances[:, :-1]).any():  # from elsewhere, and not nearest first
+        order = np.argsort(distances, axis=1, kind="stable")
+        indices, distances = (np.take_along_axis(x, order, axis=1) for x in (indices, distances))
     n, k = indices.shape
     if init is not None:
         init = np.asarray(init, dtype=np.float32)
         if init.shape != (n, 2) or not np.isfinite(init).all():
             raise ValueError(f"`init` must have two finite values for each of the {n:,} rows.")
-        init = np.ascontiguousarray(init).ravel()
-    if not (min_dist >= 0 and spread > 0 and density >= 0):
-        raise ValueError("`min_dist` and `density` must not be negative, and `spread` must be above 0.")
-    epochs = (500 if n <= 10_000 else 200) if epochs is None else _positive(epochs, "epochs")
+        init = init.ravel()
+    if not (min_dist >= 0 and spread > 0 and density >= 0 and 0 <= mix <= 1):
+        raise ValueError("`min_dist` and `density` must be 0 or more, `spread` above 0, and `mix` from 0 to 1.")
+    epochs = None if epochs is None else _positive(epochs, "epochs")
     xy = _knnect.umap(
-        indices.ravel(), distances.ravel(), k, init, min_dist, spread, epochs, seed, density
+        indices.ravel(), distances.ravel(), k, init, mix, min_dist, spread, epochs, seed, density
     )
     return xy.reshape(n, 2)
 
@@ -167,21 +174,22 @@ def average(indices, distances, far=1.0):
     if not (np.isfinite(far) and far > 0):
         raise ValueError("`far` must be a number above 0.")
     indices, distances = _graph(indices, distances)
-    n, k = indices.shape
-    return _knnect.average(indices.ravel(), distances.ravel(), k, n, far).reshape(-1, 4)
+    return _knnect.average(indices.ravel(), distances.ravel(), indices.shape[1], far).reshape(-1, 4)
 
 
-def two_hop(A, keep=100, threads=None):
-    """Connections over one stop in between: the matrix product `A @ A`.
+def two_hop(A, B=None, keep=100, threads=None):
+    """Connections over one stop in between: the matrix product `A @ B`.
 
     Keeps the `keep` strongest connections of each row while calculating. The full product of a
     connectome with itself is often too large to hold, although nearly all values are tiny.
 
     Parameters
     ----------
-    A :         (n, n) sparse matrix, array or DataFrame
-                Weights from rows to columns. Must not be negative. Use `A.T` for the connections
-                in the other direction.
+    A :         (n, s) sparse matrix, array or DataFrame
+                Weights from rows to stops. Must not be negative.
+    B :         (s, m) sparse matrix, array or DataFrame, optional
+                Weights from stops to columns. Must not be negative. `A` by default, which then
+                needs as many rows as columns. Use `two_hop(A.T)` for the other direction.
     keep :      int
                 Of equally strong connections, those to the first columns are kept.
     threads :   int, optional
@@ -189,16 +197,19 @@ def two_hop(A, keep=100, threads=None):
 
     Returns
     -------
-    (n, n) scipy.sparse.csr_matrix of float32
+    (n, m) scipy.sparse.csr_matrix of float32
     """
     A = _rows(A)
-    if A.shape[0] != A.shape[1]:
-        raise ValueError(f"`A` must have as many rows as columns, but its shape is {A.shape}.")
-    if A.nnz and A.data.min() < 0:
-        raise ValueError("`A` must not have negative values.")
-    n = A.shape[0]
-    indptr, indices, values = _knnect.two_hop(*_parts(A), n, _positive(keep, "keep"), _threads(threads))
-    return sp.csr_matrix((values, indices, indptr), shape=(n, n))
+    B = A if B is None else _rows(B)
+    if A.shape[1] != B.shape[0]:
+        raise ValueError(f"`A` has {A.shape[1]:,} columns, but there are {B.shape[0]:,} rows to go on from.")
+    if any(X.nnz and X.data.min() < 0 for X in (A, B)):
+        raise ValueError("Weights must not be negative.")
+    shape = A.shape[0], B.shape[1]
+    indptr, indices, values = _knnect.two_hop(
+        _parts(A), _parts(B), shape[1], _positive(keep, "keep"), _threads(threads)
+    )
+    return sp.csr_matrix((values, indices, indptr), shape=shape)
 
 
 def _rows(X):
@@ -231,14 +242,13 @@ def _graph(indices, distances=None):
         raise ValueError(f"`indices` must be row numbers from 0 to {n - 1:,}, or -1 for none.")
     missing = indices == -1
     if distances is not None:
-        distances = np.array(distances, dtype=np.float32, order="C")
+        distances = np.asarray(distances, dtype=np.float32)
         if distances.shape != indices.shape:
             raise ValueError("`indices` and `distances` must have the same shape.")
         if np.isnan(distances[~missing]).any() or (distances[~missing] < 0).any():
             raise ValueError("`distances` must be numbers that are not negative.")
         missing |= np.isinf(distances)
-    indices = np.where(missing, 2**32 - 1, indices.astype(np.int64)).astype(np.uint32)
-    return np.ascontiguousarray(indices), distances
+    return np.where(missing, 2**32 - 1, indices.astype(np.int64)).astype(np.uint32), distances
 
 
 def _positive(value, name):

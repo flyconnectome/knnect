@@ -5,8 +5,10 @@
 
 pub mod knn;
 pub mod linkage;
+#[cfg(feature = "parallel")]
 pub mod neighbors;
 pub mod pca;
 pub mod tsne;
+#[cfg(feature = "parallel")]
 pub mod two_hop;
 pub mod umap;

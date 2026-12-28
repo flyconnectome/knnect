@@ -157,6 +157,11 @@ fn fast_pow(x: f32, p: f32) -> f32 {
     f32::from_bits(((whole as i32 + 127) << 23) as u32) * frac
 }
 
+/// The number of epochs that umap-learn uses for `n` points.
+pub fn default_epochs(n: usize, density: f32) -> u32 {
+    (if n <= 10_000 { 500 } else { 200 }) + if density > 0.0 { 200 } else { 0 }
+}
+
 /// Fits `1 / (1 + a x^(2b))` to the target curve, as umap-learn does.
 pub fn fit_curve(min_dist: f32, spread: f32) -> (f32, f32) {
     let (min_dist, spread) = (min_dist as f64, spread as f64);

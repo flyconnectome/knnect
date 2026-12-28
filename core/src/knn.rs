@@ -55,6 +55,31 @@ impl<'a> Rows<'a> {
     }
 }
 
+/// Sparse rows that own their values.
+pub struct Table {
+    pub indptr: Vec<u32>,
+    pub indices: Vec<u32>,
+    pub values: Vec<f32>,
+}
+
+impl Table {
+    /// Copies some rows, in the order given.
+    pub fn pick(rows: Rows, ids: &[u32]) -> Self {
+        let mut t = Table { indptr: vec![0], indices: vec![], values: vec![] };
+        for &i in ids {
+            let (a, b) = (rows.indptr[i as usize] as usize, rows.indptr[i as usize + 1] as usize);
+            t.indices.extend_from_slice(&rows.indices[a..b]);
+            t.values.extend_from_slice(&rows.values[a..b]);
+            t.indptr.push(t.indices.len() as u32);
+        }
+        t
+    }
+
+    pub fn rows(&self) -> Rows<'_> {
+        Rows { indptr: &self.indptr, indices: &self.indices, values: &self.values }
+    }
+}
+
 /// What a distance needs to know about each row, besides what it shares with the other.
 /// The meaning depends on the metric; see `Shard::totals`.
 #[derive(Clone, Copy, Default)]
@@ -86,7 +111,7 @@ pub(crate) struct Best {
     k: usize,
     pub(crate) items: Vec<(f32, u32)>,
     /// Anything at least this far away is not among the nearest.
-    pub(crate) worst: f32,
+    worst: f32,
 }
 
 impl Best {
@@ -101,7 +126,7 @@ impl Best {
 
     /// Only for distances below `worst`.
     #[inline]
-    pub(crate) fn add(&mut self, d: f32, i: u32) {
+    fn add(&mut self, d: f32, i: u32) {
         let at = self.items.partition_point(|&(b, _)| b <= d);
         self.items.insert(at, (d, i));
         self.items.truncate(self.k);
@@ -117,7 +142,7 @@ pub(crate) struct Scratch {
     double: Vec<f64>,
     seen: Vec<u32>,
     own: Vec<f32>,
-    pub(crate) distances: Vec<f32>,
+    distances: Vec<f32>,
 }
 
 impl Shard {
@@ -218,7 +243,7 @@ impl Shard {
     }
 
     /// Fills `s.distances` with the distances of a query to all candidates.
-    pub(crate) fn distances(&self, queries: Rows, q: usize, s: &mut Scratch) {
+    fn distances(&self, queries: Rows, q: usize, s: &mut Scratch) {
         let own = self.totals_of(queries, q);
         match self.metric {
             Metric::Cosine | Metric::Correlation => {
@@ -325,6 +350,25 @@ impl Shard {
         }
     }
 
+    /// Adds the candidates that are nearer to a query than those in `best`. Leaves out `own`,
+    /// which is the query itself. `name` turns the position of a candidate into its number. The
+    /// scratch space may be that of a larger shard.
+    #[inline]
+    pub(crate) fn nearest(
+        &self, queries: Rows, q: usize, own: Option<usize>, s: &mut Scratch, best: &mut Best, name: impl Fn(usize) -> u32,
+    ) {
+        self.distances(queries, q, s);
+        let distances = &mut s.distances[..self.n];
+        if let Some(own) = own {
+            distances[own] = f32::INFINITY;
+        }
+        for (i, &d) in distances.iter().enumerate() {
+            if d < best.worst {
+                best.add(d, name(i));
+            }
+        }
+    }
+
     /// The `k` nearest candidates of each query, nearest first.
     ///
     /// `offset` is the global number of the shard's first row and `query_offset` that of
@@ -341,20 +385,12 @@ impl Shard {
         let mut s = self.scratch();
         let mut best = Best::new(k);
         for q in 0..queries.len() {
-            self.distances(queries, q, &mut s);
-            let own = (query_offset + q).wrapping_sub(offset);
-            if own < self.n {
-                s.distances[own] = f32::INFINITY;
-            }
+            let own = Some((query_offset + q).wrapping_sub(offset)).filter(|&own| own < self.n);
             best.clear();
-            for (i, &d) in s.distances.iter().enumerate() {
-                if d < best.worst {
-                    best.add(d, i as u32);
-                }
-            }
+            self.nearest(queries, q, own, &mut s, &mut best, |i| (i + offset) as u32);
             for j in 0..k {
                 let (d, i) = match best.items.get(j) {
-                    Some(&(d, i)) => (d, i + offset as u32),
+                    Some(&(d, i)) => (d, i),
                     None => (f32::INFINITY, u32::MAX),
                 };
                 out_idx[q * k + j] = i;
