@@ -10,6 +10,7 @@ use knnect::umap::{default_epochs, Params, Umap};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::sync::OnceLock;
 
 type Ints<'py> = PyReadonlyArray1<'py, u32>;
 type Floats<'py> = PyReadonlyArray1<'py, f32>;
@@ -23,20 +24,26 @@ fn rows<'a>(t: &'a Table) -> PyResult<Rows<'a>> {
 
 /// Runs without holding up other Python threads, on the given number of cores or all.
 fn run<T: Send>(py: Python, threads: Option<usize>, f: impl FnOnce() -> T + Send) -> PyResult<T> {
-    let Some(threads) = threads else { return Ok(py.detach(f)) };
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+    // The threads that rayon keeps do not exist in a copy of the process, as `multiprocessing`
+    // makes with "fork". Waiting for them would take forever.
+    static FIRST: OnceLock<u32> = OnceLock::new();
+    let is_copy = *FIRST.get_or_init(std::process::id) != std::process::id();
+    if threads.is_none() && !is_copy {
+        return Ok(py.detach(f));
+    }
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.unwrap_or(0)).build(); // 0 for all
     let pool = pool.map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(py.detach(|| pool.install(f)))
 }
 
 #[pyfunction]
 fn neighbors<'py>(
-    py: Python<'py>, x: Table, cols: usize, k: usize, metric: u32, groups: Ints, n_groups: usize,
+    py: Python<'py>, x: Table, cols: usize, width: usize, k: usize, metric: u32, groups: Ints, n_groups: usize,
     threads: Option<usize>,
 ) -> PyResult<(Array<'py, i32>, Array<'py, f32>)> {
     let (x, groups) = (rows(&x)?, groups.as_slice()?);
     let (indices, distances) =
-        run(py, threads, || nn::neighbors(x, cols, k, Metric::from_number(metric), groups, n_groups))?;
+        run(py, threads, || nn::neighbors(x, cols, width, k, Metric::from_number(metric), groups, n_groups))?;
     // Missing neighbours, which are the largest number here, become -1.
     let indices: Vec<i32> = indices.into_iter().map(|i| i as i32).collect();
     Ok((indices.into_pyarray(py), distances.into_pyarray(py)))

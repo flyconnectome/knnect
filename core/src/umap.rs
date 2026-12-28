@@ -369,7 +369,9 @@ fn largest_component(g: &Graph) -> Vec<bool> {
 /// repeated averaging. It need not converge; it only has to get large-scale order right.
 fn spectral_start(g: &Graph, rng: &mut Rng, iterations: usize) -> Vec<f32> {
     let n = g.ptr.len() - 1;
-    let main = largest_component(g);
+    let mut main = largest_component(g);
+    // Without any links, the largest is a single point, which has no direction.
+    main.iter_mut().zip(g.ptr.windows(2)).for_each(|(m, p)| *m &= p[0] < p[1]);
     let root: Vec<f32> = (0..n)
         .map(|i| g.weight[g.ptr[i]..g.ptr[i + 1]].iter().sum::<f32>().sqrt())
         .collect();

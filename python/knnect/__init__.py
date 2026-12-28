@@ -47,7 +47,7 @@ def neighbors(X, k=15, *, metric="cosine", groups=None, threads=None):
     -------
     indices :   (n, k) array of int32
                 Row numbers of the neighbours, nearest first. -1 where there is none. Of equally
-                near rows, those with the lowest numbers are chosen.
+                near rows, those that follow the row are chosen, starting over after the last.
     distances : (n, k) array of float32
                 Infinite where there is no neighbour.
     """
@@ -59,11 +59,17 @@ def neighbors(X, k=15, *, metric="cosine", groups=None, threads=None):
     names, codes = np.unique(np.zeros(n) if groups is None else np.asarray(groups), return_inverse=True)
     if codes.shape != (n,):
         raise ValueError(f"`groups` must have one value for each of the {n:,} rows.")
+    width = k * max(len(names), 1)
+    if n * width >= 2**32:
+        raise ValueError(
+            f"The result can have up to 2^32 places, but {n:,} rows with {k:,} neighbours in each of "
+            f"{len(names):,} groups need more. Use a smaller `k` or fewer `groups`."
+        )
+    used, _ = _used_columns(X)
     indices, distances = _knnect.neighbors(
-        _parts(X), X.shape[1], k, METRICS.index(metric),
+        _parts(used), used.shape[1], X.shape[1], k, METRICS.index(metric),
         codes.astype(np.uint32), len(names), _positive_or_none(threads, "threads"),
     )
-    width = k * len(names)
     return indices.reshape(n, width), distances.reshape(n, width)
 
 
@@ -130,7 +136,8 @@ def ward(X, indices, *, metric="cosine"):
                 As returned by `neighbors`.
     metric :    "cosine" | "euclidean"
                 Ward's method needs Euclidean distances. With "cosine", rows are scaled to length
-                1 first, where the squared Euclidean distance is twice the cosine distance.
+                1 first, where the squared Euclidean distance is twice the cosine distance. Rows
+                without values then count as unrelated to all others.
 
     Returns
     -------
@@ -139,7 +146,7 @@ def ward(X, indices, *, metric="cosine"):
     """
     if metric not in ("cosine", "euclidean"):
         raise ValueError(f"`metric` must be cosine or euclidean, not {metric!r}.")
-    X = _rows(X)
+    X, _ = _used_columns(_rows(X))
     indices, _ = _graph(indices)
     if len(indices) != X.shape[0]:
         raise ValueError(f"`X` has {X.shape[0]:,} rows, but `indices` has {len(indices):,}.")
@@ -204,10 +211,13 @@ def two_hop(A, B=None, *, keep=100, threads=None):
     if any(X.nnz and X.data.min() < 0 for X in (A, B)):
         raise ValueError("Weights must not be negative.")
     shape = A.shape[0], B.shape[1]
+    B, columns = _used_columns(B)
     indptr, indices, values = _knnect.two_hop(
-        _parts(A), _parts(B), shape[1], _positive(keep, "keep"),
+        _parts(A), _parts(B), B.shape[1], _positive(keep, "keep"),
         _positive_or_none(threads, "threads"),
     )
+    if columns is not None:
+        indices = columns[indices]
     return sp.csr_matrix((values, indices, indptr), shape=shape)
 
 
@@ -222,13 +232,26 @@ def _rows(X):
         X.sum_duplicates()
     if not np.isfinite(X.data).all():
         raise ValueError("The table has values that are missing or infinite.")
-    if X.nnz >= 2**32:
-        raise ValueError("Tables can have up to 2^32 values.")
+    if max(X.nnz, X.shape[0]) >= 2**32:
+        raise ValueError("Tables can have up to 2^32 rows and values.")
     return X
 
 
+def _used_columns(X):
+    """Leave out columns without values if there are many, as each one takes up memory.
+
+    Columns may be numbered by IDs, of which there can be far more than memory has room for.
+    Returns the table and the numbers of the columns that are left, or None for all.
+    """
+    if X.shape[1] <= X.nnz:
+        return X, None
+    columns, indices = np.unique(X.indices, return_inverse=True)
+    return sp.csr_matrix((X.data, indices, X.indptr), shape=(X.shape[0], len(columns))), columns
+
+
 def _parts(X):
-    return X.indptr.astype(np.uint32), X.indices.astype(np.uint32), X.data
+    # Rust needs values that follow each other in memory, which those of SciPy may not
+    return X.indptr.astype(np.uint32), X.indices.astype(np.uint32), np.ascontiguousarray(X.data)
 
 
 def _graph(indices, distances=None):

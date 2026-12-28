@@ -106,32 +106,41 @@ pub struct Shard {
     core: Vec<f32>,
 }
 
-/// The nearest candidates so far, nearest first. Of equally near ones, the first is kept.
+/// The nearest candidates so far, nearest first. Of equally near ones, those with the lowest
+/// numbers are kept.
 pub(crate) struct Best {
     k: usize,
     pub(crate) items: Vec<(f32, u32)>,
-    /// Anything at least this far away is not among the nearest.
-    worst: f32,
+    /// Only what comes before this is among the nearest.
+    worst: (f32, u32),
 }
+
+/// Never kept, as nothing is infinitely near the start.
+const NOTHING: (f32, u32) = (f32::INFINITY, 0);
 
 impl Best {
     pub(crate) fn new(k: usize) -> Self {
-        Best { k, items: Vec::with_capacity(k + 1), worst: f32::INFINITY }
+        Best { k, items: Vec::with_capacity(k + 1), worst: NOTHING }
     }
 
     pub(crate) fn clear(&mut self) {
         self.items.clear();
-        self.worst = f32::INFINITY;
+        self.worst = NOTHING;
     }
 
-    /// Only for distances below `worst`.
     #[inline]
-    fn add(&mut self, d: f32, i: u32) {
-        let at = self.items.partition_point(|&(b, _)| b <= d);
-        self.items.insert(at, (d, i));
-        self.items.truncate(self.k);
-        if self.items.len() == self.k {
-            self.worst = self.items[self.k - 1].0;
+    fn offer(&mut self, d: f32, number: impl FnOnce() -> u32) {
+        if d > self.worst.0 {
+            return;
+        }
+        let new = (d, number());
+        if new < self.worst {
+            let at = self.items.partition_point(|b| *b < new);
+            self.items.insert(at, new);
+            self.items.truncate(self.k);
+            if self.items.len() == self.k {
+                self.worst = self.items[self.k - 1];
+            }
         }
     }
 }
@@ -350,12 +359,12 @@ impl Shard {
         }
     }
 
-    /// Adds the candidates that are nearer to a query than those in `best`. Leaves out `own`,
-    /// which is the query itself. `name` turns the position of a candidate into its number. The
-    /// scratch space may be that of a larger shard.
+    /// Offers all candidates to `best`, except `own`, which is the query itself. `number` turns
+    /// the position of a candidate into its number. The scratch space may be that of a larger
+    /// shard.
     #[inline]
     pub(crate) fn nearest(
-        &self, queries: Rows, q: usize, own: Option<usize>, s: &mut Scratch, best: &mut Best, name: impl Fn(usize) -> u32,
+        &self, queries: Rows, q: usize, own: Option<usize>, s: &mut Scratch, best: &mut Best, number: impl Fn(usize) -> u32,
     ) {
         self.distances(queries, q, s);
         let distances = &mut s.distances[..self.n];
@@ -363,9 +372,7 @@ impl Shard {
             distances[own] = f32::INFINITY;
         }
         for (i, &d) in distances.iter().enumerate() {
-            if d < best.worst {
-                best.add(d, name(i));
-            }
+            best.offer(d, || number(i));
         }
     }
 

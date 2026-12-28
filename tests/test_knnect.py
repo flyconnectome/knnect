@@ -1,5 +1,9 @@
 """Compared with scikit-learn and SciPy, which calculate the same from full tables."""
 
+import multiprocessing
+import sys
+import time
+
 import knnect
 import numpy as np
 import pandas as pd
@@ -176,10 +180,82 @@ def test_input_is_not_changed():
     np.testing.assert_array_equal(x.indices, before[1])
 
 
+def test_columns_numbered_by_ids():
+    ids = np.array([720575940600000001, 720575940600000002, 720575940600000001, 5])
+    x = sp.csr_matrix((np.ones(4), ids, [0, 2, 3, 4]), shape=(3, 2**60))
+    small = np.array([[0, 1, 1], [0, 1, 0], [1, 0, 0]])
+    for metric in ("cosine", "euclidean"):
+        np.testing.assert_allclose(knnect.neighbors(x, k=2, metric=metric)[1], knnect.neighbors(small, k=2, metric=metric)[1])
+    np.testing.assert_allclose(knnect.ward(x, everyone(3)), knnect.ward(small, everyone(3)))
+    hops = knnect.two_hop(np.eye(3), x)
+    assert hops.shape == x.shape and (hops != x).nnz == 0
+
+
+def test_columns_without_values_count_for_the_correlation():
+    x = np.zeros((4, 1000))
+    x[np.arange(4), [3, 3, 500, 999]] = 1
+    x[:, 7] = [1, 2, 3, 4]
+    d = squareform(pdist(x, "correlation")) + np.diag([np.inf] * 4)
+    np.testing.assert_allclose(knnect.neighbors(x, k=3, metric="correlation")[1], np.sort(d, axis=1)[:, :3], atol=1e-6)
+
+
+def test_values_with_gaps_in_memory():
+    values = np.arange(1, 9, dtype=np.float32)[::2]
+    x = sp.csr_matrix((values, np.array([0, 1, 0, 1]), np.array([0, 2, 4])), shape=(2, 2))
+    assert not x.data.flags.c_contiguous
+    for result in (knnect.neighbors(x, k=1)[1], knnect.ward(x, everyone(2)), knnect.two_hop(x).data):
+        assert np.isfinite(result).all()
+
+
+def test_empty_rows_are_unrelated_in_ward():
+    x = np.array([[1, 0], [0, 1], [0, 0], [0, 0]])
+    want = linkage(np.eye(4), "ward")
+    np.testing.assert_allclose(knnect.ward(x, everyone(4))[:, 2], want[:, 2])
+
+
+@pytest.mark.parametrize("value", [0, 1])
+def test_many_equal_rows(value):
+    # They must not all have the same neighbours, which would make dendrograms very slow
+    x = np.vstack([table(300), np.full((20_000, 80), value)])
+    indices, distances = knnect.neighbors(x, k=10)
+    assert np.bincount(indices.ravel()).max() < 200
+    start = time.time()
+    for Z in (knnect.ward(x, indices), knnect.average(indices, distances)):
+        assert is_valid_linkage(Z)
+    assert time.time() - start < 20  # takes well below 1 s
+
+
+@pytest.mark.parametrize("mix", [1.0, 0.0])
+def test_umap_without_links(mix):
+    # With `mix=0`, only neighbours that list each other are linked, and here none do
+    indices = np.array([[1], [2], [0]]) if mix == 0 else np.full((3, 1), -1)
+    assert np.isfinite(knnect.umap(indices, np.ones((3, 1)), mix=mix)).all()
+    assert np.isfinite(knnect.umap([[-1]], [[np.inf]])).all()
+
+
+def test_table_without_rows():
+    indices, distances = knnect.neighbors(np.zeros((0, 5)), k=3)
+    assert indices.shape == distances.shape == (0, 3)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="has no fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*")
+def test_in_a_forked_process():
+    x = table(100)
+    knnect.neighbors(x)  # starts threads, which the other process does not have
+    process = multiprocessing.get_context("fork").Process(target=knnect.neighbors, args=(x,))
+    process.start()
+    process.join(20)
+    stuck = process.is_alive()
+    process.kill()
+    assert not stuck and process.exitcode == 0
+
+
 @pytest.mark.parametrize(
     "call",
     [
         lambda x, i, d: knnect.neighbors(x, k=0),
+        lambda x, i, d: knnect.neighbors(x, k=10**12),
         lambda x, i, d: knnect.neighbors(x, metric="manhattan"),
         lambda x, i, d: knnect.neighbors(x, groups=[1, 2]),
         lambda x, i, d: knnect.neighbors(np.where(x > 25, np.nan, x)),

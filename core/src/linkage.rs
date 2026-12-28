@@ -51,6 +51,9 @@ struct Ward {
     sums: Vec<Sum>,
     /// Squared length of each sum.
     square: Vec<f64>,
+    /// How many of the rows are empty, if rows have length 1. Each of them then stands for a
+    /// direction of its own, so that it is as far from all others as unrelated rows are.
+    empty: Vec<f64>,
     /// One cluster is unpacked: its sum in full, and the columns in which it has values.
     unpacked: usize,
     full: Vec<f64>,
@@ -63,6 +66,7 @@ impl Ward {
         let mut w = Ward {
             sums: Vec::with_capacity(2 * n),
             square: Vec::with_capacity(2 * n),
+            empty: Vec::with_capacity(2 * n),
             unpacked: usize::MAX,
             full: vec![0.0; cols],
             filled: vec![],
@@ -72,7 +76,9 @@ impl Ward {
             let scale = if unit && square > 0.0 { 1.0 / square.sqrt() } else { 1.0 };
             let (ix, v) = rows.row(i).map(|(c, v)| (c as u32, v as f64 * scale)).unzip();
             w.sums.push(Sum::Sparse(ix, v));
-            w.square.push(square * scale * scale);
+            let empty = if unit && square == 0.0 { 1.0 } else { 0.0 };
+            w.square.push(square * scale * scale + empty);
+            w.empty.push(empty);
         }
         w
     }
@@ -128,7 +134,9 @@ impl Distance for Ward {
         self.filled.sort_unstable();
         self.filled.dedup();
         self.unpacked = self.sums.len();
-        self.square.push(self.filled.iter().map(|&c| self.full[c as usize].powi(2)).sum());
+        let empty = self.empty[a] + self.empty[b];
+        self.square.push(self.filled.iter().map(|&c| self.full[c as usize].powi(2)).sum::<f64>() + empty);
+        self.empty.push(empty);
         self.sums.push(if self.filled.len() * 4 > self.full.len() {
             Sum::Full(self.full.clone())
         } else {
@@ -148,7 +156,7 @@ pub fn average(idx: &[u32], dist: &[f32], k: usize, far: f64) -> Vec<Merge> {
 }
 
 /// Ward's method, on the rows as they are or scaled to length 1 (`unit`), which makes it
-/// follow the cosine distance.
+/// follow the cosine distance. Empty rows then count as unrelated to all others.
 pub fn ward(rows: Rows, cols: usize, idx: &[u32], k: usize, unit: bool) -> Vec<Merge> {
     dendrogram(links(idx, k, |_| 1.0), Ward::new(rows, cols, unit))
 }
