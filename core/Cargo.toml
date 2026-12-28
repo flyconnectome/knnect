@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["parallel"]
-# Uses all processor cores. Not available in the browser, which has its own workers.
+# Functions that use all processor cores. Left out in the browser, which has its own workers.
 parallel = ["dep:rayon"]
 
 [dependencies]

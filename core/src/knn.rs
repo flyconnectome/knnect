@@ -21,7 +21,7 @@ pub enum Metric {
 }
 
 impl Metric {
-    /// The order of `METRICS` in `metrics.ts`.
+    /// The order of `METRICS` in the Python interface and in `metrics.ts` of bigclust-web.
     pub fn from_number(n: u32) -> Self {
         [Self::Euclidean, Self::Cosine, Self::Cityblock, Self::Correlation, Self::Chebyshev]
             [n as usize]
@@ -34,7 +34,7 @@ enum Column {
     Dense(Vec<f32>),
 }
 
-/// Sparse rows, as in `sparse.ts`.
+/// Sparse rows: row `i` is `indptr[i]` to `indptr[i + 1]` of `indices` and `values`.
 #[derive(Clone, Copy)]
 pub struct Rows<'a> {
     pub indptr: &'a [u32],
@@ -52,6 +52,31 @@ impl<'a> Rows<'a> {
     pub fn row(&self, i: usize) -> impl Iterator<Item = (usize, f32)> + 'a {
         let (a, b) = (self.indptr[i] as usize, self.indptr[i + 1] as usize);
         self.indices[a..b].iter().map(|&c| c as usize).zip(self.values[a..b].iter().copied())
+    }
+}
+
+/// Sparse rows that own their values.
+pub struct Table {
+    pub indptr: Vec<u32>,
+    pub indices: Vec<u32>,
+    pub values: Vec<f32>,
+}
+
+impl Table {
+    /// Copies some rows, in the order given.
+    pub fn pick(rows: Rows, ids: &[u32]) -> Self {
+        let mut t = Table { indptr: vec![0], indices: vec![], values: vec![] };
+        for &i in ids {
+            let (a, b) = (rows.indptr[i as usize] as usize, rows.indptr[i as usize + 1] as usize);
+            t.indices.extend_from_slice(&rows.indices[a..b]);
+            t.values.extend_from_slice(&rows.values[a..b]);
+            t.indptr.push(t.indices.len() as u32);
+        }
+        t
+    }
+
+    pub fn rows(&self) -> Rows<'_> {
+        Rows { indptr: &self.indptr, indices: &self.indices, values: &self.values }
     }
 }
 
@@ -81,8 +106,47 @@ pub struct Shard {
     core: Vec<f32>,
 }
 
+/// The nearest candidates so far, nearest first. Of equally near ones, those with the lowest
+/// numbers are kept.
+pub(crate) struct Best {
+    k: usize,
+    pub(crate) items: Vec<(f32, u32)>,
+    /// Only what comes before this is among the nearest.
+    worst: (f32, u32),
+}
+
+/// Never kept, as nothing is infinitely near the start.
+const NOTHING: (f32, u32) = (f32::INFINITY, 0);
+
+impl Best {
+    pub(crate) fn new(k: usize) -> Self {
+        Best { k, items: Vec::with_capacity(k + 1), worst: NOTHING }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        self.worst = NOTHING;
+    }
+
+    #[inline]
+    fn offer(&mut self, d: f32, number: impl FnOnce() -> u32) {
+        if d > self.worst.0 {
+            return;
+        }
+        let new = (d, number());
+        if new < self.worst {
+            let at = self.items.partition_point(|b| *b < new);
+            self.items.insert(at, new);
+            self.items.truncate(self.k);
+            if self.items.len() == self.k {
+                self.worst = self.items[self.k - 1];
+            }
+        }
+    }
+}
+
 /// Space to calculate in, kept between queries.
-struct Scratch {
+pub(crate) struct Scratch {
     single: Vec<f32>,
     double: Vec<f64>,
     seen: Vec<u32>,
@@ -175,7 +239,7 @@ impl Shard {
         self.n == 0
     }
 
-    fn scratch(&self) -> Scratch {
+    pub(crate) fn scratch(&self) -> Scratch {
         let double = matches!(self.metric, Metric::Euclidean | Metric::Cityblock);
         let chebyshev = self.metric == Metric::Chebyshev;
         Scratch {
@@ -295,6 +359,23 @@ impl Shard {
         }
     }
 
+    /// Offers all candidates to `best`, except `own`, which is the query itself. `number` turns
+    /// the position of a candidate into its number. The scratch space may be that of a larger
+    /// shard.
+    #[inline]
+    pub(crate) fn nearest(
+        &self, queries: Rows, q: usize, own: Option<usize>, s: &mut Scratch, best: &mut Best, number: impl Fn(usize) -> u32,
+    ) {
+        self.distances(queries, q, s);
+        let distances = &mut s.distances[..self.n];
+        if let Some(own) = own {
+            distances[own] = f32::INFINITY;
+        }
+        for (i, &d) in distances.iter().enumerate() {
+            best.offer(d, || number(i));
+        }
+    }
+
     /// The `k` nearest candidates of each query, nearest first.
     ///
     /// `offset` is the global number of the shard's first row and `query_offset` that of
@@ -309,30 +390,13 @@ impl Shard {
         out_dist: &mut [f32],
     ) {
         let mut s = self.scratch();
-        let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+        let mut best = Best::new(k);
         for q in 0..queries.len() {
-            self.distances(queries, q, &mut s);
-            let own = (query_offset + q).wrapping_sub(offset);
-            if own < self.n {
-                s.distances[own] = f32::INFINITY;
-            }
+            let own = Some((query_offset + q).wrapping_sub(offset)).filter(|&own| own < self.n);
             best.clear();
-            let mut worst = f32::INFINITY;
-            for (i, &d) in s.distances.iter().enumerate() {
-                if d < worst {
-                    let at = best.partition_point(|&(b, _)| b <= d);
-                    best.insert(at, (d, i as u32));
-                    best.truncate(k);
-                    if best.len() == k {
-                        worst = best[k - 1].0;
-                    }
-                }
-            }
+            self.nearest(queries, q, own, &mut s, &mut best, |i| (i + offset) as u32);
             for j in 0..k {
-                let (d, i) = match best.get(j) {
-                    Some(&(d, i)) => (d, i + offset as u32),
-                    None => (f32::INFINITY, u32::MAX),
-                };
+                let (d, i) = best.items.get(j).copied().unwrap_or((f32::INFINITY, u32::MAX));
                 out_idx[q * k + j] = i;
                 out_dist[q * k + j] = d;
             }
