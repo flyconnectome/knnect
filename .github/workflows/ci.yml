@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Never stop in the middle of publishing
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   rust:
@@ -77,3 +78,42 @@ jobs:
         with:
           name: package-${{ matrix.os }}-${{ matrix.target }}
           path: dist/
+
+  # For platforms without a package, where pip compiles it
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - run: uv pip install dist/*.tar.gz
+      - run: uv run --no-project python -c "import knnect, numpy; knnect.neighbors(numpy.eye(3), k=1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-source
+          path: dist/
+
+  # Tags such as v0.1.0 are published on PyPI, which knows this file and the environment
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [rust, python, packages, source]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/knnect/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Check that the tag is the version in Cargo.toml
+        run: ls dist && test -f "dist/knnect-${GITHUB_REF_NAME#v}.tar.gz"
+      - uses: pypa/gh-action-pypi-publish@release/v1
