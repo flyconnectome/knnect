@@ -5,7 +5,7 @@
 //! exported as plain `free` replaces the system one in native builds and hangs the tests.
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use crate::{
+use knnect::{
     knn::{Metric, Rows, Shard},
     pca::pca,
     tsne::Forces,

@@ -1,0 +1,17 @@
+[package]
+name = "knnect-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "_knnect"
+crate-type = ["cdylib"]
+
+[dependencies]
+knnect = { path = "../core" }
+numpy = "0.29"
+pyo3 = { version = "0.29", features = ["abi3-py311"] }
+rayon = "1.10"

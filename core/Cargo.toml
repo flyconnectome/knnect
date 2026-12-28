@@ -1,0 +1,15 @@
+[package]
+name = "knnect"
+description = "Neighbours, layouts and dendrograms for large sparse tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["parallel"]
+# Uses all processor cores. Not available in the browser, which has its own workers.
+parallel = ["dep:rayon"]
+
+[dependencies]
+rayon = { version = "1.10", optional = true }
