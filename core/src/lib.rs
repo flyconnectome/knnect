@@ -4,6 +4,9 @@
 //! all pairs of rows.
 
 pub mod knn;
+pub mod linkage;
+pub mod neighbors;
 pub mod pca;
 pub mod tsne;
+pub mod two_hop;
 pub mod umap;

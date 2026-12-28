@@ -1,0 +1,197 @@
+"""Compared with scikit-learn and SciPy, which calculate the same from full tables."""
+
+import knnect
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+from scipy.cluster.hierarchy import fcluster, is_valid_linkage, linkage
+from scipy.spatial.distance import pdist, squareform
+from sklearn.metrics import adjusted_rand_score
+
+
+def table(n=300, m=80, seed=0):
+    """Sparse counts, with columns that are filled to different degrees."""
+    rng = np.random.default_rng(seed)
+    x = rng.integers(1, 30, size=(n, m)) * (rng.random((n, m)) < np.linspace(0.01, 0.6, m))
+    x[:, 0] += 1  # no empty rows
+    return x.astype(np.float32)
+
+
+@pytest.fixture(scope="module")
+def planted():
+    """20 types of 15 rows each, and their types."""
+    rng = np.random.default_rng(1)
+    types = np.repeat(np.arange(20), 15)
+    centers = rng.integers(0, 40, size=(20, 100)) * (rng.random((20, 100)) < 0.2)
+    return rng.poisson(centers[types]).astype(np.float32) + (rng.random((300, 100)) < 0.02), types
+
+
+def everyone(n):
+    """Every row as a neighbour of every other."""
+    return np.array([[j for j in range(n) if j != i] for i in range(n)])
+
+
+@pytest.mark.parametrize("metric", ["cosine", "euclidean", "cityblock", "correlation", "chebyshev"])
+def test_neighbors(metric):
+    x = table()
+    d = squareform(pdist(x.astype(float), metric))
+    np.fill_diagonal(d, np.inf)
+    indices, distances = knnect.neighbors(sp.csr_matrix(x), k=7, metric=metric)
+    np.testing.assert_allclose(distances, np.sort(d, axis=1)[:, :7], atol=2e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.take_along_axis(d, indices, axis=1), distances, atol=2e-5, rtol=1e-5)
+
+
+def test_neighbors_over_several_shards():
+    # More rows than fit into one shard
+    x = sp.random(20_000, 200, density=0.03, random_state=0, format="csr", dtype=np.float32)
+    indices, distances = knnect.neighbors(x, k=5)
+    some = np.arange(0, 20_000, 397)
+    unit = sp.diags_array(1 / np.maximum(sp.linalg.norm(x, axis=1), 1e-30)) @ x
+    d = 1 - (unit[some] @ unit.T).toarray()
+    d[np.arange(len(some)), some] = np.inf
+    np.testing.assert_allclose(distances[some], np.sort(d, axis=1)[:, :5], atol=1e-5)
+    assert (indices != np.arange(20_000)[:, None]).all()
+
+
+def test_neighbors_in_every_group():
+    x, k = table(), 4
+    groups = np.array(["b", "a", "c"])[np.random.default_rng(0).integers(0, 3, len(x))]
+    indices, distances = knnect.neighbors(x, k=k, groups=groups)
+    assert indices.shape == (300, 12)
+    assert (np.diff(distances, axis=1) >= 0).all()
+    d = squareform(pdist(x.astype(float), "cosine"))
+    np.fill_diagonal(d, np.inf)
+    for name in "abc":
+        assert ((groups[indices] == name).sum(axis=1) == k).all()
+        want = np.sort(d[:, groups == name], axis=1)[:, :k]
+        found = np.sort(np.where(groups[indices] == name, distances, np.inf), axis=1)[:, :k]
+        np.testing.assert_allclose(found, want, atol=1e-5)
+
+
+def test_too_few_neighbors():
+    indices, distances = knnect.neighbors(table(4), k=5, groups=[0, 0, 0, 1])
+    assert ((indices == -1).sum(axis=1) == [7, 7, 7, 7]).all()
+    assert np.isinf(distances[indices == -1]).all() and np.isfinite(distances[indices != -1]).all()
+    assert (indices[:, -1] == -1).all()  # missing ones are last
+
+
+def test_result_does_not_depend_on_threads():
+    x = np.repeat(table(500), 3, axis=0)  # many ties
+    one, all_ = knnect.neighbors(x, threads=1), knnect.neighbors(x)
+    np.testing.assert_array_equal(one[0], all_[0])
+    np.testing.assert_array_equal(one[1], all_[1])
+    assert (all_[0][:3, :2] == [[1, 2], [0, 2], [0, 1]]).all()
+
+
+def test_kinds_of_tables():
+    x = table()
+    want = knnect.neighbors(x)[1]
+    for other in (sp.csc_matrix(x), sp.coo_array(x), pd.DataFrame(x), pd.DataFrame.sparse.from_spmatrix(sp.csr_matrix(x)), x.astype(np.uint16)):
+        np.testing.assert_array_equal(knnect.neighbors(other)[1], want)
+
+
+@pytest.mark.parametrize("metric", ["cosine", "euclidean"])
+def test_ward_is_that_of_scipy_if_all_are_linked(metric):
+    x = table(120).astype(float)
+    unit = x / np.linalg.norm(x, axis=1, keepdims=True) if metric == "cosine" else x
+    want = linkage(unit, "ward")
+    Z = knnect.ward(x, everyone(120), metric=metric)
+    np.testing.assert_allclose(Z[:, 2], want[:, 2], rtol=1e-5)
+    for t in (5, 20, 60):
+        assert adjusted_rand_score(fcluster(Z, t, "maxclust"), fcluster(want, t, "maxclust")) == 1
+
+
+def test_average_is_that_of_scipy_if_all_are_linked():
+    x = table(120).astype(float)
+    d = squareform(pdist(x, "cosine"))
+    idx = everyone(120)
+    want = linkage(squareform(d, checks=False), "average")
+    Z = knnect.average(idx, np.take_along_axis(d, idx, axis=1))
+    np.testing.assert_allclose(Z[:, 2], want[:, 2], rtol=1e-4)
+    for t in (5, 20, 60):
+        assert adjusted_rand_score(fcluster(Z, t, "maxclust"), fcluster(want, t, "maxclust")) == 1
+
+
+def test_average_counts_missing_pairs_as_far():
+    # 0-1 are close, 1-2 less so, and 0-2 are not linked
+    Z = knnect.average(np.array([[1], [2], [1]]), np.array([[0.1], [0.4], [0.4]]))
+    np.testing.assert_allclose(Z, [[0, 1, 0.1, 2], [2, 3, (0.4 + 1) / 2, 3]], rtol=1e-6)
+
+
+@pytest.mark.parametrize("method", ["ward", "average"])
+def test_dendrograms_from_few_neighbors(planted, method):
+    x, types = planted
+    indices, distances = knnect.neighbors(x, k=6)  # links only within types, or few others
+    Z = knnect.ward(x, indices) if method == "ward" else knnect.average(indices, distances)
+    assert is_valid_linkage(Z) and Z[-1, 3] == 300
+    assert (np.diff(Z[:, 2]) >= 0).all()
+    assert (Z[:, 0] < Z[:, 1]).all()
+    assert adjusted_rand_score(types, fcluster(Z, 20, "maxclust")) == 1
+
+
+@pytest.mark.parametrize("missing", [np.array([[-1], [-1], [-1]]), np.array([[1], [0], [-1]])])
+def test_dendrograms_without_links(missing):
+    x = np.eye(3)
+    for Z in (knnect.ward(x, missing), knnect.average(missing, np.where(missing < 0, np.inf, 0.5))):
+        assert is_valid_linkage(Z) and Z[-1, 3] == 3
+    np.testing.assert_allclose(knnect.ward(x, missing)[:, 2], linkage(x, "ward")[:, 2])
+
+
+def test_umap(planted):
+    x, types = planted
+    graph = knnect.neighbors(x, k=10)
+    xy = knnect.umap(*graph)
+    assert xy.shape == (300, 2) and np.isfinite(xy).all()
+    near = np.argsort(squareform(pdist(xy)), axis=1)[:, 1:6]
+    assert (types[near] == types[:, None]).mean() > 0.95
+    np.testing.assert_array_equal(xy, knnect.umap(*graph))
+
+
+def test_umap_follows_given_positions(planted):
+    x, types = planted
+    graph = knnect.neighbors(x, k=10)
+    for direction in (1, -1):  # a mirrored start gives a mirrored layout
+        xy = knnect.umap(*graph, init=np.c_[direction * types * 100.0, np.zeros(300)])
+        middle = [xy[types == t, 0].mean() for t in range(20)]
+        assert direction * np.corrcoef(middle, np.arange(20))[0, 1] > 0.7
+
+
+def test_two_hop():
+    A = sp.random(200, 200, density=0.1, random_state=0, format="csr", dtype=np.float32)
+    full = (A @ A).toarray()
+    np.testing.assert_allclose(knnect.two_hop(A, keep=200).toarray(), full, rtol=1e-5)
+    top = knnect.two_hop(A, keep=5)
+    assert (np.diff(top.indptr) <= 5).all()
+    np.testing.assert_allclose(np.sort(top.toarray(), axis=1)[:, -5:], np.sort(full, axis=1)[:, -5:], rtol=1e-5)
+
+
+def test_input_is_not_changed():
+    x = sp.csr_matrix((np.ones(3), np.array([1, 0, 0]), np.array([0, 2, 3])), shape=(2, 2))
+    before = x.data.copy(), x.indices.copy()
+    knnect.neighbors(x, k=1)
+    np.testing.assert_array_equal(x.data, before[0])
+    np.testing.assert_array_equal(x.indices, before[1])
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda x, i, d: knnect.neighbors(x, k=0),
+        lambda x, i, d: knnect.neighbors(x, metric="manhattan"),
+        lambda x, i, d: knnect.neighbors(x, groups=[1, 2]),
+        lambda x, i, d: knnect.neighbors(np.where(x > 25, np.nan, x)),
+        lambda x, i, d: knnect.ward(x[:-1], i),
+        lambda x, i, d: knnect.ward(x, i + 1000),
+        lambda x, i, d: knnect.average(i, d[:, 1:]),
+        lambda x, i, d: knnect.average(i, d, far=np.inf),
+        lambda x, i, d: knnect.umap(i, -d),
+        lambda x, i, d: knnect.umap(i, d, init=np.zeros((3, 2))),
+        lambda x, i, d: knnect.two_hop(x),
+        lambda x, i, d: knnect.two_hop(-np.eye(3)),
+    ],
+)
+def test_wrong_input(call):
+    x = table(50)
+    with pytest.raises(ValueError):
+        call(x, *knnect.neighbors(x, k=3))

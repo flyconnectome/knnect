@@ -1,0 +1,251 @@
+"""Neighbours, layouts and dendrograms for large sparse tables.
+
+Everything starts from the nearest neighbours of each row. The distances between all pairs of
+rows are never held in memory.
+
+>>> import knnect
+>>> indices, distances = knnect.neighbors(X, k=15)       # X: sparse, one row per item
+>>> xy = knnect.umap(indices, distances)                 # a layout
+>>> Z = knnect.ward(X, indices)                          # a dendrogram, as in SciPy
+
+Neighbours are given as two arrays with one row per item, nearest first: the row numbers of the
+neighbours (-1 where there is none) and their distances.
+"""
+
+from importlib.metadata import version
+
+import numpy as np
+import scipy.sparse as sp
+
+from . import _knnect
+
+__version__ = version("knnect")
+__all__ = ["average", "neighbors", "two_hop", "umap", "ward"]
+
+# In the order of `Metric` in core/src/knn.rs
+METRICS = ("euclidean", "cosine", "cityblock", "correlation", "chebyshev")
+
+
+def neighbors(X, k=15, metric="cosine", groups=None, threads=None):
+    """Find the exact nearest neighbours of each row.
+
+    Parameters
+    ----------
+    X :         (n, m) sparse matrix, array or DataFrame
+    k :         int
+                Number of neighbours, not counting the row itself.
+    metric :    "cosine" | "euclidean" | "cityblock" | "correlation" | "chebyshev"
+                With "cosine" and "correlation", rows without values are 1 away from all others.
+    groups :    (n, ) array, optional
+                The group of each row, such as the dataset it comes from. If given, finds `k`
+                neighbours in *every* group, so `k` times the number of groups. Without this,
+                neighbours may all be from the same group if groups differ systematically.
+    threads :   int, optional
+                Number of processor cores to use. All by default.
+
+    Returns
+    -------
+    indices :   (n, k) array of int32
+                Row numbers of the neighbours, nearest first. -1 where there is none. Of equally
+                near rows, those with the lowest numbers are chosen.
+    distances : (n, k) array of float32
+                Infinite where there is no neighbour.
+    """
+    if metric not in METRICS:
+        raise ValueError(f"`metric` must be one of {', '.join(METRICS)}, not {metric!r}.")
+    k = _positive(k, "k")
+    X = _rows(X)
+    n = X.shape[0]
+    if groups is not None:
+        names, codes = np.unique(np.asarray(groups), return_inverse=True)
+        if codes.shape != (n,):
+            raise ValueError(f"`groups` must have one value for each of the {n:,} rows.")
+        groups = codes.astype(np.uint32), len(names)
+    indices, distances = _knnect.neighbors(
+        *_parts(X), X.shape[1], k, METRICS.index(metric), groups, _threads(threads)
+    )
+    width = k * (groups[1] if groups else 1)
+    return indices.reshape(n, width), distances.reshape(n, width)
+
+
+def umap(indices, distances, init=None, min_dist=0.1, spread=1.0, epochs=None, seed=42, density=0.0):
+    """Calculate a layout in two dimensions from nearest neighbours.
+
+    Follows umap-learn. Layouts are of the same quality, but not identical. The same input and
+    seed always give the same layout.
+
+    Parameters
+    ----------
+    indices, distances : (n, k) arrays
+                As returned by `neighbors`.
+    init :      (n, 2) array, optional
+                Positions to start from. Use another layout of the same rows to get one that can
+                be compared with it. By default, starts from the large-scale structure.
+    min_dist, spread : float
+                How tightly points are packed, as in umap-learn.
+    epochs :    int, optional
+                Number of rounds. 500 for up to 10,000 rows and 200 for more by default.
+    seed :      int
+    density :   float
+                How strongly to keep differences in density (densMAP). umap-learn uses 2.
+
+    Returns
+    -------
+    (n, 2) array of float32
+    """
+    indices, distances = _graph(indices, distances)
+    n, k = indices.shape
+    if init is not None:
+        init = np.asarray(init, dtype=np.float32)
+        if init.shape != (n, 2) or not np.isfinite(init).all():
+            raise ValueError(f"`init` must have two finite values for each of the {n:,} rows.")
+        init = np.ascontiguousarray(init).ravel()
+    if not (min_dist >= 0 and spread > 0 and density >= 0):
+        raise ValueError("`min_dist` and `density` must not be negative, and `spread` must be above 0.")
+    epochs = (500 if n <= 10_000 else 200) if epochs is None else _positive(epochs, "epochs")
+    xy = _knnect.umap(
+        indices.ravel(), distances.ravel(), k, init, min_dist, spread, epochs, seed, density
+    )
+    return xy.reshape(n, 2)
+
+
+def ward(X, indices, metric="cosine"):
+    """Build a dendrogram with Ward's method, joining only clusters linked by neighbours.
+
+    Heights are exact. If every pair of rows is linked, the result is that of SciPy. As not all
+    pairs are considered, a merge can be closer than the one before it. It then gets the height
+    of the one before.
+
+    Clusters without any links between them are joined at the top, the largest first.
+
+    Parameters
+    ----------
+    X :         (n, m) sparse matrix, array or DataFrame
+    indices :   (n, k) array
+                As returned by `neighbors`.
+    metric :    "cosine" | "euclidean"
+                Ward's method needs Euclidean distances. With "cosine", rows are scaled to length
+                1 first, where the squared Euclidean distance is twice the cosine distance.
+
+    Returns
+    -------
+    (n - 1, 4) array
+                A linkage as used by `scipy.cluster.hierarchy`.
+    """
+    if metric not in ("cosine", "euclidean"):
+        raise ValueError(f"`metric` must be cosine or euclidean, not {metric!r}.")
+    X = _rows(X)
+    indices, _ = _graph(indices)
+    if len(indices) != X.shape[0]:
+        raise ValueError(f"`X` has {X.shape[0]:,} rows, but `indices` has {len(indices):,}.")
+    Z = _knnect.ward(*_parts(X), X.shape[1], indices.ravel(), indices.shape[1], metric == "cosine")
+    return Z.reshape(-1, 4)
+
+
+def average(indices, distances, far=1.0):
+    """Build a dendrogram with average linkage, from nearest neighbours alone.
+
+    The distance between two clusters is the average over all pairs of their members, where
+    pairs that are not neighbours count as `far` apart.
+
+    Parameters
+    ----------
+    indices, distances : (n, k) arrays
+                As returned by `neighbors`, or from elsewhere, such as NBLAST. If two rows list
+                each other with different distances, the smaller one counts.
+    far :       float
+                Distance of pairs that are not neighbours. Should be the distance of unrelated
+                rows: 1 for cosine distances between rows without negative values. Larger
+                distances count as this.
+
+    Returns
+    -------
+    (n - 1, 4) array
+                A linkage as used by `scipy.cluster.hierarchy`. Clusters without any links
+                between them are joined at `far`.
+    """
+    if not (np.isfinite(far) and far > 0):
+        raise ValueError("`far` must be a number above 0.")
+    indices, distances = _graph(indices, distances)
+    n, k = indices.shape
+    return _knnect.average(indices.ravel(), distances.ravel(), k, n, far).reshape(-1, 4)
+
+
+def two_hop(A, keep=100, threads=None):
+    """Connections over one stop in between: the matrix product `A @ A`.
+
+    Keeps the `keep` strongest connections of each row while calculating. The full product of a
+    connectome with itself is often too large to hold, although nearly all values are tiny.
+
+    Parameters
+    ----------
+    A :         (n, n) sparse matrix, array or DataFrame
+                Weights from rows to columns. Must not be negative. Use `A.T` for the connections
+                in the other direction.
+    keep :      int
+                Of equally strong connections, those to the first columns are kept.
+    threads :   int, optional
+                Number of processor cores to use. All by default.
+
+    Returns
+    -------
+    (n, n) scipy.sparse.csr_matrix of float32
+    """
+    A = _rows(A)
+    if A.shape[0] != A.shape[1]:
+        raise ValueError(f"`A` must have as many rows as columns, but its shape is {A.shape}.")
+    if A.nnz and A.data.min() < 0:
+        raise ValueError("`A` must not have negative values.")
+    n = A.shape[0]
+    indptr, indices, values = _knnect.two_hop(*_parts(A), n, _positive(keep, "keep"), _threads(threads))
+    return sp.csr_matrix((values, indices, indptr), shape=(n, n))
+
+
+def _rows(X):
+    """Anything that looks like a table as sparse rows of float32, without changing it."""
+    if hasattr(X, "dtypes"):  # a DataFrame, of which the columns may be sparse
+        is_sparse = all(str(t).startswith("Sparse") for t in X.dtypes)
+        X = X.sparse.to_coo() if is_sparse and X.shape[1] else X.to_numpy()
+    X = sp.csr_matrix(X, dtype=np.float32)
+    if not X.has_canonical_format:
+        X = X.copy()
+        X.sum_duplicates()
+    if not np.isfinite(X.data).all():
+        raise ValueError("The table has values that are missing or infinite.")
+    if X.nnz >= 2**32:
+        raise ValueError("Tables can have up to 2^32 values.")
+    return X
+
+
+def _parts(X):
+    return X.indptr.astype(np.uint32), X.indices.astype(np.uint32), X.data
+
+
+def _graph(indices, distances=None):
+    """Neighbours as arrays of uint32 (missing ones are the largest number) and float32."""
+    indices = np.asarray(indices)
+    if indices.ndim != 2 or indices.shape[1] == 0 or indices.dtype.kind not in "iu":
+        raise ValueError("`indices` must be a table of whole numbers with one row per item.")
+    n = len(indices)
+    if indices.size and (indices.min() < -1 or indices.max() >= n):
+        raise ValueError(f"`indices` must be row numbers from 0 to {n - 1:,}, or -1 for none.")
+    missing = indices == -1
+    if distances is not None:
+        distances = np.array(distances, dtype=np.float32, order="C")
+        if distances.shape != indices.shape:
+            raise ValueError("`indices` and `distances` must have the same shape.")
+        if np.isnan(distances[~missing]).any() or (distances[~missing] < 0).any():
+            raise ValueError("`distances` must be numbers that are not negative.")
+        missing |= np.isinf(distances)
+    indices = np.where(missing, 2**32 - 1, indices.astype(np.int64)).astype(np.uint32)
+    return np.ascontiguousarray(indices), distances
+
+
+def _positive(value, name):
+    if int(value) != value or value < 1:
+        raise ValueError(f"`{name}` must be a whole number above 0, not {value!r}.")
+    return int(value)
+
+
+def _threads(threads):
+    return None if threads is None else _positive(threads, "threads")

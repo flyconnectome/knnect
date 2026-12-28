@@ -81,13 +81,43 @@ pub struct Shard {
     core: Vec<f32>,
 }
 
+/// The nearest candidates so far, nearest first. Of equally near ones, the first is kept.
+pub(crate) struct Best {
+    k: usize,
+    pub(crate) items: Vec<(f32, u32)>,
+    /// Anything at least this far away is not among the nearest.
+    pub(crate) worst: f32,
+}
+
+impl Best {
+    pub(crate) fn new(k: usize) -> Self {
+        Best { k, items: Vec::with_capacity(k + 1), worst: f32::INFINITY }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        self.worst = f32::INFINITY;
+    }
+
+    /// Only for distances below `worst`.
+    #[inline]
+    pub(crate) fn add(&mut self, d: f32, i: u32) {
+        let at = self.items.partition_point(|&(b, _)| b <= d);
+        self.items.insert(at, (d, i));
+        self.items.truncate(self.k);
+        if self.items.len() == self.k {
+            self.worst = self.items[self.k - 1].0;
+        }
+    }
+}
+
 /// Space to calculate in, kept between queries.
-struct Scratch {
+pub(crate) struct Scratch {
     single: Vec<f32>,
     double: Vec<f64>,
     seen: Vec<u32>,
     own: Vec<f32>,
-    distances: Vec<f32>,
+    pub(crate) distances: Vec<f32>,
 }
 
 impl Shard {
@@ -175,7 +205,7 @@ impl Shard {
         self.n == 0
     }
 
-    fn scratch(&self) -> Scratch {
+    pub(crate) fn scratch(&self) -> Scratch {
         let double = matches!(self.metric, Metric::Euclidean | Metric::Cityblock);
         let chebyshev = self.metric == Metric::Chebyshev;
         Scratch {
@@ -188,7 +218,7 @@ impl Shard {
     }
 
     /// Fills `s.distances` with the distances of a query to all candidates.
-    fn distances(&self, queries: Rows, q: usize, s: &mut Scratch) {
+    pub(crate) fn distances(&self, queries: Rows, q: usize, s: &mut Scratch) {
         let own = self.totals_of(queries, q);
         match self.metric {
             Metric::Cosine | Metric::Correlation => {
@@ -309,7 +339,7 @@ impl Shard {
         out_dist: &mut [f32],
     ) {
         let mut s = self.scratch();
-        let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+        let mut best = Best::new(k);
         for q in 0..queries.len() {
             self.distances(queries, q, &mut s);
             let own = (query_offset + q).wrapping_sub(offset);
@@ -317,19 +347,13 @@ impl Shard {
                 s.distances[own] = f32::INFINITY;
             }
             best.clear();
-            let mut worst = f32::INFINITY;
             for (i, &d) in s.distances.iter().enumerate() {
-                if d < worst {
-                    let at = best.partition_point(|&(b, _)| b <= d);
-                    best.insert(at, (d, i as u32));
-                    best.truncate(k);
-                    if best.len() == k {
-                        worst = best[k - 1].0;
-                    }
+                if d < best.worst {
+                    best.add(d, i as u32);
                 }
             }
             for j in 0..k {
-                let (d, i) = match best.get(j) {
+                let (d, i) = match best.items.get(j) {
                     Some(&(d, i)) => (d, i + offset as u32),
                     None => (f32::INFINITY, u32::MAX),
                 };

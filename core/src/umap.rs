@@ -292,7 +292,8 @@ fn symmetric_graph(idx: &[u32], dist: &[f32], strength: &[f32], n: usize, k: usi
         distance: vec![],
     };
     let mut own: Vec<(u32, f32, f32)> = vec![];
-    for i in 0..n {
+    // `other` is already ordered, as `i` increased while filling.
+    for (i, other) in incoming.iter().enumerate() {
         own.clear();
         own.extend(
             (i * k..(i + 1) * k)
@@ -300,7 +301,6 @@ fn symmetric_graph(idx: &[u32], dist: &[f32], strength: &[f32], n: usize, k: usi
                 .map(|j| (idx[j], strength[j], dist[j])),
         );
         own.sort_unstable_by_key(|e| e.0);
-        let other = &incoming[i]; // already ordered, as `i` increased while filling
         let (mut p, mut q) = (0, 0);
         while p < own.len() || q < other.len() {
             let a = own.get(p).map_or(u32::MAX, |e| e.0);
@@ -425,6 +425,16 @@ fn spectral_start(g: &Graph, rng: &mut Rng, iterations: usize) -> Vec<f32> {
     v
 }
 
+/// Moves and scales positions so that the longer side goes from 0 to 10.
+fn scaled(xy: &[f32], rng: &mut Rng) -> Vec<f32> {
+    let range = |c: usize| {
+        xy.iter().skip(c).step_by(2).fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)))
+    };
+    let low = [range(0).0, range(1).0];
+    let size = (range(0).1 - low[0]).max(range(1).1 - low[1]).max(1e-30);
+    xy.iter().enumerate().map(|(i, v)| 10.0 * (v - low[i % 2]) / size + 1e-3 * (rng.unit() - 0.5)).collect()
+}
+
 fn orthonormalise(v: &mut [f32], trivial: &[f32]) {
     for c in 0..2 {
         let dot = |v: &[f32], f: &dyn Fn(usize, &[f32]) -> f32| -> f64 {
@@ -453,11 +463,21 @@ impl Umap {
     /// `idx` and `dist` hold `k` neighbours per point, nearest first, without the point
     /// itself. `u32::MAX` marks a missing neighbour.
     pub fn new(idx: &[u32], dist: &[f32], k: usize, p: &Params) -> Self {
+        Self::start_at(idx, dist, k, p, None)
+    }
+
+    /// Like `new`, but starts from given positions (x and y in turn), so that the layout
+    /// can be compared with the one they come from. They are scaled to a size that suits
+    /// the algorithm, and moved a little, as points in the same place cannot separate.
+    pub fn start_at(idx: &[u32], dist: &[f32], k: usize, p: &Params, start: Option<&[f32]>) -> Self {
         let n = idx.len() / k;
         let mut rng = Rng::new(p.seed);
         let strength = memberships(idx, dist, k);
         let g = symmetric_graph(idx, dist, &strength, n, k, p.mix);
-        let xy = spectral_start(&g, &mut rng, 200);
+        let xy = match start {
+            Some(xy) => scaled(xy, &mut rng),
+            None => spectral_start(&g, &mut rng, 200),
+        };
         let top = g.weight.iter().fold(0f32, |a, &b| a.max(b));
         let (mut heads, mut tails, mut every, mut mu) = (vec![], vec![], vec![], vec![]);
         for i in 0..n {
