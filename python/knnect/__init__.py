@@ -12,6 +12,7 @@ Neighbours are given as two arrays with one row per item, nearest first: the row
 neighbours (-1 where there is none) and their distances.
 """
 
+import warnings
 from importlib.metadata import version
 
 import numpy as np
@@ -24,6 +25,8 @@ __all__ = ["average", "neighbors", "two_hop", "umap", "ward"]
 
 # In the order of `Metric` in core/src/knn.rs
 METRICS = ("euclidean", "cosine", "cityblock", "correlation", "chebyshev")
+# Dendrograms take minutes if a row is a neighbour of more rows than this
+MANY = 10_000
 
 
 def neighbors(X, k=15, *, metric="cosine", groups=None, threads=None):
@@ -89,7 +92,7 @@ def umap(
                 Positions to start from. Use another layout of the same rows to get one that can
                 be compared with it. By default, starts from the large-scale structure.
     min_dist, spread : float
-                How tightly points are packed, as in umap-learn.
+                How tightly points are packed, as in umap-learn. `min_dist` can be up to `spread`.
     epochs :    int, optional
                 Number of rounds. By default 500 for up to 10,000 rows and 200 for more, and 200
                 more with `density`.
@@ -111,8 +114,10 @@ def umap(
         if init.shape != (n, 2) or not np.isfinite(init).all():
             raise ValueError(f"`init` must have two finite values for each of the {n:,} rows.")
         init = init.ravel()
-    if not (min_dist >= 0 and spread > 0 and density >= 0 and 0 <= mix <= 1):
-        raise ValueError("`min_dist` and `density` must be 0 or more, `spread` above 0, and `mix` from 0 to 1.")
+    if not (0 <= min_dist <= spread and 0 < spread < np.inf):
+        raise ValueError("`spread` must be a number above 0, and `min_dist` from 0 to `spread`.")
+    if not (0 <= density < np.inf and 0 <= mix <= 1):
+        raise ValueError("`density` must be a number of 0 or more, and `mix` from 0 to 1.")
     xy = _knnect.umap(
         indices.ravel(), distances.ravel(), k, init, mix, min_dist, spread,
         _positive_or_none(epochs, "epochs"), seed, density,
@@ -128,6 +133,8 @@ def ward(X, indices, *, metric="cosine"):
     of the one before.
 
     Clusters without any links between them are joined at the top, the largest first.
+
+    Slow if a single row is a neighbour of most others, which gives a warning.
 
     Parameters
     ----------
@@ -150,6 +157,7 @@ def ward(X, indices, *, metric="cosine"):
     indices, _ = _graph(indices)
     if len(indices) != X.shape[0]:
         raise ValueError(f"`X` has {X.shape[0]:,} rows, but `indices` has {len(indices):,}.")
+    _warn_if_slow(indices)
     Z = _knnect.ward(_parts(X), X.shape[1], indices.ravel(), indices.shape[1], metric == "cosine")
     return Z.reshape(-1, 4)
 
@@ -159,6 +167,8 @@ def average(indices, distances, *, far=1.0):
 
     The distance between two clusters is the average over all pairs of their members, where
     pairs that are not neighbours count as `far` apart.
+
+    Slow if a single row is a neighbour of most others, which gives a warning.
 
     Parameters
     ----------
@@ -179,6 +189,7 @@ def average(indices, distances, *, far=1.0):
     if not (np.isfinite(far) and far > 0):
         raise ValueError("`far` must be a number above 0.")
     indices, distances = _graph(indices, distances)
+    _warn_if_slow(indices)
     return _knnect.average(indices.ravel(), distances.ravel(), indices.shape[1], far).reshape(-1, 4)
 
 
@@ -187,6 +198,8 @@ def two_hop(A, B=None, *, keep=100, threads=None):
 
     Keeps the `keep` strongest connections of each row while calculating. The full product of a
     connectome with itself is often too large to hold, although nearly all values are tiny.
+
+    Stops are matched by position. If both tables are DataFrames, their labels must agree.
 
     Parameters
     ----------
@@ -204,6 +217,12 @@ def two_hop(A, B=None, *, keep=100, threads=None):
     -------
     (n, m) scipy.sparse.csr_matrix of float32
     """
+    onward = A if B is None else B
+    if hasattr(A, "columns") and hasattr(onward, "index") and not A.columns.equals(onward.index):
+        raise ValueError(
+            "The columns of `A` must have the same labels as the rows to go on from, in the same order. "
+            "Reorder them with `.reindex`, or use `.to_numpy()` to match them by position."
+        )
     A = _rows(A)
     B = A if B is None else _rows(B)
     if A.shape[1] != B.shape[0]:
@@ -273,6 +292,16 @@ def _graph(indices, distances=None):
     indices = indices.astype(np.uint32)
     indices[missing] = 2**32 - 1
     return indices, distances
+
+
+def _warn_if_slow(indices):
+    most = np.bincount(indices[indices != 2**32 - 1]).max(initial=0)
+    if most > MANY:
+        warnings.warn(
+            f"One row is a neighbour of {most:,} others, so this can take minutes. Such rows often "
+            "have hardly any values, and leaving them out helps.",
+            stacklevel=3,
+        )
 
 
 def _positive(value, name):

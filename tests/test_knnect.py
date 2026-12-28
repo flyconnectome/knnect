@@ -3,6 +3,7 @@
 import multiprocessing
 import sys
 import time
+import warnings
 
 import knnect
 import numpy as np
@@ -231,6 +232,35 @@ def test_umap_without_links(mix):
     indices = np.array([[1], [2], [0]]) if mix == 0 else np.full((3, 1), -1)
     assert np.isfinite(knnect.umap(indices, np.ones((3, 1)), mix=mix)).all()
     assert np.isfinite(knnect.umap([[-1]], [[np.inf]])).all()
+
+
+@pytest.mark.parametrize("settings", [{"min_dist": 2}, {"spread": np.inf}, {"density": np.inf}])
+def test_umap_settings_without_a_layout(settings):
+    with pytest.raises(ValueError, match="must be"):
+        knnect.umap(*knnect.neighbors(table()), **settings)
+
+
+def test_two_hop_checks_labels():
+    A = pd.DataFrame([[0, 1], [2, 0]], index=["a", "b"], columns=["a", "b"])
+    np.testing.assert_array_equal(knnect.two_hop(A).toarray(), A @ A)
+    for tables in ([A[["b", "a"]]], [A, A.loc[["b", "a"]]]):
+        with pytest.raises(ValueError, match="same labels"):
+            knnect.two_hop(*tables)
+    # Without labels, they are matched by position
+    np.testing.assert_array_equal(knnect.two_hop(A, A.to_numpy()).toarray(), A @ A)
+
+
+def test_warns_if_a_row_is_near_most_others(monkeypatch):
+    x = table()
+    i, d = np.zeros((300, 1), dtype=int), np.full((300, 1), 0.5)
+    i[0] = 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        knnect.ward(x, i)
+    monkeypatch.setattr(knnect, "MANY", 200)
+    for build in (lambda: knnect.ward(x, i), lambda: knnect.average(i, d)):
+        with pytest.warns(UserWarning, match="neighbour of 299 others"):
+            build()
 
 
 def test_table_without_rows():
