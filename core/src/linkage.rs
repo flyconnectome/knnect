@@ -144,7 +144,7 @@ impl Distance for Ward {
 /// missing one. Pairs that are not neighbours count as `far` apart, and no distance counts as
 /// larger than that.
 pub fn average(idx: &[u32], dist: &[f32], k: usize, far: f64) -> Vec<Merge> {
-    dendrogram(links(idx, k, |e| (far - dist[e] as f64).max(0.0)), Average { far })
+    dendrogram(links(idx, k, |e| far - dist[e] as f64), Average { far })
 }
 
 /// Ward's method, on the rows as they are or scaled to length 1 (`unit`), which makes it
@@ -154,13 +154,16 @@ pub fn ward(rows: Rows, cols: usize, idx: &[u32], k: usize, unit: bool) -> Vec<M
 }
 
 /// The links of each row, in both directions and each once. Where both rows list the other
-/// with different weights, the larger one counts.
+/// with different weights, the larger one counts. Only weights above zero make a link.
 fn links(idx: &[u32], k: usize, weight: impl Fn(usize) -> f64) -> Vec<Vec<(u32, f64)>> {
     let mut links = vec![vec![]; idx.len() / k];
     for (e, &j) in idx.iter().enumerate() {
         let i = e / k;
-        if j != u32::MAX && j as usize != i {
-            let w = weight(e);
+        if j == u32::MAX || j as usize == i {
+            continue;
+        }
+        let w = weight(e);
+        if w > 0.0 {
             links[i].push((j, w));
             links[j as usize].push((i as u32, w));
         }
@@ -195,7 +198,6 @@ struct Tree {
     parent: Vec<u32>,
     size: Vec<f64>,
     merges: Vec<Merge>,
-    height: f64,
 }
 
 impl Tree {
@@ -206,8 +208,8 @@ impl Tree {
         (self.parent[a as usize], self.parent[b as usize]) = (new, new);
         self.size.push(self.size[a as usize] + self.size[b as usize]);
         // As not all pairs are considered, a merge can be lower than the one before.
-        self.height = self.height.max(height);
-        self.merges.push((a.min(b), a.max(b), self.height, self.size[new as usize] as u32));
+        let height = self.merges.last().map_or(height, |m| m.2.max(height));
+        self.merges.push((a.min(b), a.max(b), height, self.size[new as usize] as u32));
         new
     }
 
@@ -232,7 +234,6 @@ fn dendrogram(mut links: Vec<Vec<(u32, f64)>>, mut d: impl Distance) -> Vec<Merg
         parent: (0..n as u32).collect(),
         size: vec![1.0; n],
         merges: Vec::with_capacity(n.saturating_sub(1)),
-        height: 0.0,
     };
     let mut queue = vec![];
     for (i, linked) in links.iter().enumerate() {
@@ -258,7 +259,7 @@ fn dendrogram(mut links: Vec<Vec<(u32, f64)>>, mut d: impl Distance) -> Vec<Merg
                 if total[c as usize] == 0.0 {
                     others.push(c);
                 }
-                total[c as usize] += w.max(f64::MIN_POSITIVE); // so that it counts as a link
+                total[c as usize] += w;
             }
         }
         let mut own = Vec::with_capacity(others.len());

@@ -21,7 +21,7 @@ pub enum Metric {
 }
 
 impl Metric {
-    /// The order of `METRICS` in `metrics.ts`.
+    /// The order of `METRICS` in the Python interface and in `metrics.ts` of bigclust-web.
     pub fn from_number(n: u32) -> Self {
         [Self::Euclidean, Self::Cosine, Self::Cityblock, Self::Correlation, Self::Chebyshev]
             [n as usize]
@@ -34,7 +34,7 @@ enum Column {
     Dense(Vec<f32>),
 }
 
-/// Sparse rows, as in `sparse.ts`.
+/// Sparse rows: row `i` is `indptr[i]` to `indptr[i + 1]` of `indices` and `values`.
 #[derive(Clone, Copy)]
 pub struct Rows<'a> {
     pub indptr: &'a [u32],
@@ -389,10 +389,7 @@ impl Shard {
             best.clear();
             self.nearest(queries, q, own, &mut s, &mut best, |i| (i + offset) as u32);
             for j in 0..k {
-                let (d, i) = match best.items.get(j) {
-                    Some(&(d, i)) => (d, i),
-                    None => (f32::INFINITY, u32::MAX),
-                };
+                let (d, i) = best.items.get(j).copied().unwrap_or((f32::INFINITY, u32::MAX));
                 out_idx[q * k + j] = i;
                 out_dist[q * k + j] = d;
             }

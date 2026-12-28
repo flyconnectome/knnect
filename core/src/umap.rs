@@ -228,7 +228,8 @@ fn memberships(idx: &[u32], dist: &[f32], k: usize) -> Vec<f32> {
     let overall = (sum / count.max(1) as f64) as f32;
     let mut out = vec![0f32; idx.len()];
     for start in (0..idx.len()).step_by(k) {
-        let row: Vec<usize> = (start..start + k).filter(|&j| valid(j)).collect();
+        let mut row: Vec<usize> = (start..start + k).filter(|&j| valid(j)).collect();
+        row.sort_by(|&a, &b| dist[a].total_cmp(&dist[b]));
         if row.is_empty() {
             continue;
         }
@@ -435,8 +436,9 @@ fn scaled(xy: &[f32], rng: &mut Rng) -> Vec<f32> {
     let range = |c: usize| {
         xy.iter().skip(c).step_by(2).fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)))
     };
-    let low = [range(0).0, range(1).0];
-    let size = (range(0).1 - low[0]).max(range(1).1 - low[1]).max(1e-30);
+    let (x, y) = (range(0), range(1));
+    let low = [x.0, y.0];
+    let size = (x.1 - x.0).max(y.1 - y.0).max(1e-30);
     xy.iter().enumerate().map(|(i, v)| 10.0 * (v - low[i % 2]) / size + 1e-3 * (rng.unit() - 0.5)).collect()
 }
 
@@ -465,7 +467,7 @@ fn orthonormalise(v: &mut [f32], trivial: &[f32]) {
 }
 
 impl Umap {
-    /// `idx` and `dist` hold `k` neighbours per point, nearest first, without the point
+    /// `idx` and `dist` hold `k` neighbours per point, in any order, without the point
     /// itself. `u32::MAX` marks a missing neighbour.
     pub fn new(idx: &[u32], dist: &[f32], k: usize, p: &Params) -> Self {
         Self::start_at(idx, dist, k, p, None)

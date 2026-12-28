@@ -6,7 +6,7 @@ use rayon::prelude::*;
 /// Rows in one shard. More of them make better use of each column that is looked up, as long
 /// as the running scores (4 bytes per row) stay in the processor cache.
 const SHARD: usize = 65_536;
-/// Queries that are handled together.
+/// Queries that one thread handles at least, before it takes new ones.
 const BATCH: usize = 64;
 
 /// A shard with rows of a single group.
@@ -35,7 +35,7 @@ fn search(
 ) -> (Vec<u32>, Vec<f32>) {
     let (n, width) = (rows.len(), k * n_groups);
     let (mut indices, mut distances) = (vec![u32::MAX; n * width], vec![f32::INFINITY; n * width]);
-    if n == 0 || width == 0 {
+    if indices.is_empty() {
         return (indices, distances);
     }
     let mut members = vec![vec![]; n_groups];
@@ -53,21 +53,18 @@ fn search(
         .collect();
     let largest = parts.iter().map(|p| &p.shard).max_by_key(|s| s.len()).expect("there are rows");
     let start = || (largest.scratch(), (0..n_groups).map(|_| Best::new(k)).collect::<Vec<_>>(), vec![]);
-    let batches = indices.par_chunks_mut(BATCH * width).zip(distances.par_chunks_mut(BATCH * width));
-    batches.enumerate().for_each_init(start, |(scratch, best, all), (batch, (idx, dist))| {
-        for (j, (idx, dist)) in idx.chunks_exact_mut(width).zip(dist.chunks_exact_mut(width)).enumerate() {
-            let q = batch * BATCH + j;
-            best.iter_mut().for_each(Best::clear);
-            for p in &parts {
-                let own = p.ids.binary_search(&(q as u32)).ok();
-                p.shard.nearest(rows, q, own, scratch, &mut best[p.group], |i| p.ids[i]);
-            }
-            all.clear();
-            all.extend(best.iter().flat_map(|b| &b.items));
-            all.sort_unstable_by(|a: &(f32, u32), b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            for (&(d, i), (idx, dist)) in all.iter().zip(idx.iter_mut().zip(dist)) {
-                (*idx, *dist) = (i, d);
-            }
+    let rows_out = indices.par_chunks_mut(width).zip(distances.par_chunks_mut(width)).enumerate();
+    rows_out.with_min_len(BATCH).for_each_init(start, |(scratch, best, all), (q, (idx, dist))| {
+        best.iter_mut().for_each(Best::clear);
+        for p in &parts {
+            let own = p.ids.binary_search(&(q as u32)).ok();
+            p.shard.nearest(rows, q, own, scratch, &mut best[p.group], |i| p.ids[i]);
+        }
+        all.clear();
+        all.extend(best.iter().flat_map(|b| &b.items));
+        all.sort_unstable_by(|a: &(f32, u32), b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (&(d, i), (idx, dist)) in all.iter().zip(idx.iter_mut().zip(dist)) {
+            (*idx, *dist) = (i, d);
         }
     });
     (indices, distances)

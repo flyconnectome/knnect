@@ -26,7 +26,7 @@ __all__ = ["average", "neighbors", "two_hop", "umap", "ward"]
 METRICS = ("euclidean", "cosine", "cityblock", "correlation", "chebyshev")
 
 
-def neighbors(X, k=15, metric="cosine", groups=None, threads=None):
+def neighbors(X, k=15, *, metric="cosine", groups=None, threads=None):
     """Find the exact nearest neighbours of each row.
 
     Parameters
@@ -60,14 +60,15 @@ def neighbors(X, k=15, metric="cosine", groups=None, threads=None):
     if codes.shape != (n,):
         raise ValueError(f"`groups` must have one value for each of the {n:,} rows.")
     indices, distances = _knnect.neighbors(
-        *_parts(X), X.shape[1], k, METRICS.index(metric), codes.astype(np.uint32), len(names), _threads(threads)
+        _parts(X), X.shape[1], k, METRICS.index(metric),
+        codes.astype(np.uint32), len(names), _positive_or_none(threads, "threads"),
     )
     width = k * len(names)
     return indices.reshape(n, width), distances.reshape(n, width)
 
 
 def umap(
-    indices, distances, init=None, min_dist=0.1, spread=1.0, epochs=None, seed=42, density=0.0, mix=1.0
+    indices, distances, *, init=None, min_dist=0.1, spread=1.0, epochs=None, seed=42, density=0.0, mix=1.0
 ):
     """Calculate a layout in two dimensions from nearest neighbours.
 
@@ -98,9 +99,6 @@ def umap(
     (n, 2) array of float32
     """
     indices, distances = _graph(indices, distances)
-    if (distances[:, 1:] < distances[:, :-1]).any():  # from elsewhere, and not nearest first
-        order = np.argsort(distances, axis=1, kind="stable")
-        indices, distances = (np.take_along_axis(x, order, axis=1) for x in (indices, distances))
     n, k = indices.shape
     if init is not None:
         init = np.asarray(init, dtype=np.float32)
@@ -109,14 +107,14 @@ def umap(
         init = init.ravel()
     if not (min_dist >= 0 and spread > 0 and density >= 0 and 0 <= mix <= 1):
         raise ValueError("`min_dist` and `density` must be 0 or more, `spread` above 0, and `mix` from 0 to 1.")
-    epochs = None if epochs is None else _positive(epochs, "epochs")
     xy = _knnect.umap(
-        indices.ravel(), distances.ravel(), k, init, mix, min_dist, spread, epochs, seed, density
+        indices.ravel(), distances.ravel(), k, init, mix, min_dist, spread,
+        _positive_or_none(epochs, "epochs"), seed, density,
     )
     return xy.reshape(n, 2)
 
 
-def ward(X, indices, metric="cosine"):
+def ward(X, indices, *, metric="cosine"):
     """Build a dendrogram with Ward's method, joining only clusters linked by neighbours.
 
     Heights are exact. If every pair of rows is linked, the result is that of SciPy. As not all
@@ -145,11 +143,11 @@ def ward(X, indices, metric="cosine"):
     indices, _ = _graph(indices)
     if len(indices) != X.shape[0]:
         raise ValueError(f"`X` has {X.shape[0]:,} rows, but `indices` has {len(indices):,}.")
-    Z = _knnect.ward(*_parts(X), X.shape[1], indices.ravel(), indices.shape[1], metric == "cosine")
+    Z = _knnect.ward(_parts(X), X.shape[1], indices.ravel(), indices.shape[1], metric == "cosine")
     return Z.reshape(-1, 4)
 
 
-def average(indices, distances, far=1.0):
+def average(indices, distances, *, far=1.0):
     """Build a dendrogram with average linkage, from nearest neighbours alone.
 
     The distance between two clusters is the average over all pairs of their members, where
@@ -177,7 +175,7 @@ def average(indices, distances, far=1.0):
     return _knnect.average(indices.ravel(), distances.ravel(), indices.shape[1], far).reshape(-1, 4)
 
 
-def two_hop(A, B=None, keep=100, threads=None):
+def two_hop(A, B=None, *, keep=100, threads=None):
     """Connections over one stop in between: the matrix product `A @ B`.
 
     Keeps the `keep` strongest connections of each row while calculating. The full product of a
@@ -207,7 +205,8 @@ def two_hop(A, B=None, keep=100, threads=None):
         raise ValueError("Weights must not be negative.")
     shape = A.shape[0], B.shape[1]
     indptr, indices, values = _knnect.two_hop(
-        _parts(A), _parts(B), shape[1], _positive(keep, "keep"), _threads(threads)
+        _parts(A), _parts(B), shape[1], _positive(keep, "keep"),
+        _positive_or_none(threads, "threads"),
     )
     return sp.csr_matrix((values, indices, indptr), shape=shape)
 
@@ -245,10 +244,12 @@ def _graph(indices, distances=None):
         distances = np.asarray(distances, dtype=np.float32)
         if distances.shape != indices.shape:
             raise ValueError("`indices` and `distances` must have the same shape.")
-        if np.isnan(distances[~missing]).any() or (distances[~missing] < 0).any():
+        if not (distances[~missing] >= 0).all():
             raise ValueError("`distances` must be numbers that are not negative.")
         missing |= np.isinf(distances)
-    return np.where(missing, 2**32 - 1, indices.astype(np.int64)).astype(np.uint32), distances
+    indices = indices.astype(np.uint32)
+    indices[missing] = 2**32 - 1
+    return indices, distances
 
 
 def _positive(value, name):
@@ -257,5 +258,5 @@ def _positive(value, name):
     return int(value)
 
 
-def _threads(threads):
-    return None if threads is None else _positive(threads, "threads")
+def _positive_or_none(value, name):
+    return None if value is None else _positive(value, name)

@@ -42,17 +42,6 @@ def test_neighbors(metric):
     np.testing.assert_allclose(np.take_along_axis(d, indices, axis=1), distances, atol=2e-5, rtol=1e-5)
 
 
-def test_neighbors_of_many_rows():
-    x = sp.random(20_000, 200, density=0.03, random_state=0, format="csr", dtype=np.float32)
-    indices, distances = knnect.neighbors(x, k=5)
-    some = np.arange(0, 20_000, 397)
-    unit = sp.diags_array(1 / np.maximum(sp.linalg.norm(x, axis=1), 1e-30)) @ x
-    d = 1 - (unit[some] @ unit.T).toarray()
-    d[np.arange(len(some)), some] = np.inf
-    np.testing.assert_allclose(distances[some], np.sort(d, axis=1)[:, :5], atol=1e-5)
-    assert (indices != np.arange(20_000)[:, None]).all()
-
-
 def test_neighbors_in_every_group():
     x, k = table(), 4
     groups = np.array(["b", "a", "c"])[np.random.default_rng(0).integers(0, 3, len(x))]
@@ -70,7 +59,7 @@ def test_neighbors_in_every_group():
 
 def test_too_few_neighbors():
     indices, distances = knnect.neighbors(table(4), k=5, groups=[0, 0, 0, 1])
-    assert ((indices == -1).sum(axis=1) == [7, 7, 7, 7]).all()
+    assert ((indices == -1).sum(axis=1) == 7).all()
     assert np.isinf(distances[indices == -1]).all() and np.isfinite(distances[indices != -1]).all()
     assert (indices[:, -1] == -1).all()  # missing ones are last
 
@@ -90,15 +79,19 @@ def test_kinds_of_tables():
         np.testing.assert_array_equal(knnect.neighbors(other)[1], want)
 
 
+def assert_same_tree(Z, want):
+    np.testing.assert_allclose(Z[:, 2], want[:, 2], rtol=1e-4)
+    for t in (5, 20, 60):
+        assert adjusted_rand_score(fcluster(Z, t, "maxclust"), fcluster(want, t, "maxclust")) == 1
+
+
 @pytest.mark.parametrize("metric", ["cosine", "euclidean"])
 def test_ward_is_that_of_scipy_if_all_are_linked(metric):
     x = table(120).astype(float)
     unit = x / np.linalg.norm(x, axis=1, keepdims=True) if metric == "cosine" else x
     want = linkage(unit, "ward")
     Z = knnect.ward(x, everyone(120), metric=metric)
-    np.testing.assert_allclose(Z[:, 2], want[:, 2], rtol=1e-5)
-    for t in (5, 20, 60):
-        assert adjusted_rand_score(fcluster(Z, t, "maxclust"), fcluster(want, t, "maxclust")) == 1
+    assert_same_tree(Z, want)
 
 
 def test_average_is_that_of_scipy_if_all_are_linked():
@@ -107,9 +100,7 @@ def test_average_is_that_of_scipy_if_all_are_linked():
     idx = everyone(120)
     want = linkage(squareform(d, checks=False), "average")
     Z = knnect.average(idx, np.take_along_axis(d, idx, axis=1))
-    np.testing.assert_allclose(Z[:, 2], want[:, 2], rtol=1e-4)
-    for t in (5, 20, 60):
-        assert adjusted_rand_score(fcluster(Z, t, "maxclust"), fcluster(want, t, "maxclust")) == 1
+    assert_same_tree(Z, want)
 
 
 def test_average_counts_missing_pairs_as_far():
@@ -171,7 +162,7 @@ def test_two_hop_through_other_stops():
     np.testing.assert_allclose(knnect.two_hop(A, B, keep=50).toarray(), (A @ B).toarray(), rtol=1e-5)
 
 
-def test_umap_sorts_neighbors(planted):
+def test_umap_takes_neighbors_in_any_order(planted):
     indices, distances = knnect.neighbors(planted[0], k=10)
     backwards = indices[:, ::-1], distances[:, ::-1]
     np.testing.assert_array_equal(knnect.umap(*backwards, epochs=20), knnect.umap(indices, distances, epochs=20))

@@ -13,10 +13,12 @@ use pyo3::prelude::*;
 
 type Ints<'py> = PyReadonlyArray1<'py, u32>;
 type Floats<'py> = PyReadonlyArray1<'py, f32>;
+/// Sparse rows as in SciPy: `indptr`, `indices` and `data`.
+type Table<'py> = (Ints<'py>, Ints<'py>, Floats<'py>);
 type Array<'py, T> = Bound<'py, PyArray1<T>>;
 
-fn table<'a>(indptr: &'a Ints, indices: &'a Ints, values: &'a Floats) -> PyResult<Rows<'a>> {
-    Ok(Rows { indptr: indptr.as_slice()?, indices: indices.as_slice()?, values: values.as_slice()? })
+fn rows<'a>(t: &'a Table) -> PyResult<Rows<'a>> {
+    Ok(Rows { indptr: t.0.as_slice()?, indices: t.1.as_slice()?, values: t.2.as_slice()? })
 }
 
 /// Runs without holding up other Python threads, on the given number of cores or all.
@@ -29,12 +31,12 @@ fn run<T: Send>(py: Python, threads: Option<usize>, f: impl FnOnce() -> T + Send
 
 #[pyfunction]
 fn neighbors<'py>(
-    py: Python<'py>, indptr: Ints, indices: Ints, values: Floats, cols: usize, k: usize, metric: u32,
-    groups: Ints, n_groups: usize, threads: Option<usize>,
+    py: Python<'py>, x: Table, cols: usize, k: usize, metric: u32, groups: Ints, n_groups: usize,
+    threads: Option<usize>,
 ) -> PyResult<(Array<'py, i32>, Array<'py, f32>)> {
-    let (rows, groups) = (table(&indptr, &indices, &values)?, groups.as_slice()?);
+    let (x, groups) = (rows(&x)?, groups.as_slice()?);
     let (indices, distances) =
-        run(py, threads, || nn::neighbors(rows, cols, k, Metric::from_number(metric), groups, n_groups))?;
+        run(py, threads, || nn::neighbors(x, cols, k, Metric::from_number(metric), groups, n_groups))?;
     // Missing neighbours, which are the largest number here, become -1.
     let indices: Vec<i32> = indices.into_iter().map(|i| i as i32).collect();
     Ok((indices.into_pyarray(py), distances.into_pyarray(py)))
@@ -70,19 +72,19 @@ fn average<'py>(py: Python<'py>, indices: Ints, distances: Floats, k: usize, far
 
 #[pyfunction]
 fn ward<'py>(
-    py: Python<'py>, indptr: Ints, columns: Ints, values: Floats, cols: usize, indices: Ints, k: usize, unit: bool,
+    py: Python<'py>, x: Table, cols: usize, indices: Ints, k: usize, unit: bool,
 ) -> PyResult<Array<'py, f64>> {
-    let (rows, idx) = (table(&indptr, &columns, &values)?, indices.as_slice()?);
-    Ok(as_scipy(py, py.detach(|| linkage::ward(rows, cols, idx, k, unit))))
+    let (x, idx) = (rows(&x)?, indices.as_slice()?);
+    Ok(as_scipy(py, py.detach(|| linkage::ward(x, cols, idx, k, unit))))
 }
 
 type Csr<'py> = (Array<'py, u32>, Array<'py, u32>, Array<'py, f32>);
 
 #[pyfunction]
 fn two_hop<'py>(
-    py: Python<'py>, a: (Ints, Ints, Floats), b: (Ints, Ints, Floats), cols: usize, keep: usize, threads: Option<usize>,
+    py: Python<'py>, a: Table, b: Table, cols: usize, keep: usize, threads: Option<usize>,
 ) -> PyResult<Csr<'py>> {
-    let (a, b) = (table(&a.0, &a.1, &a.2)?, table(&b.0, &b.1, &b.2)?);
+    let (a, b) = (rows(&a)?, rows(&b)?);
     let Some(t) = run(py, threads, || strongest_product(a, b, cols, keep))? else {
         return Err(PyValueError::new_err("The result has more than 2^32 values. Use a smaller `keep`."));
     };
