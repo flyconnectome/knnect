@@ -38,7 +38,11 @@ On an Apple M3 Max, for 115,982 neurons from two connectomes and 19,826 columns:
 
 ## Installation
 
-Not on PyPI yet. Until then, this needs [Rust](https://rustup.rs):
+```bash
+pip install knnect
+```
+
+For the latest state of this repository, which needs [Rust](https://rustup.rs):
 
 ```bash
 pip install git+https://github.com/flyconnectome/knnect.git
@@ -58,6 +62,9 @@ uv run --no-sync pytest                    # compares with scikit-learn and SciP
 cargo test --release -p knnect
 cargo build -p knnect-wasm --profile wasm --target wasm32-unknown-unknown
 ```
+
+To publish a version, set it in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, merge,
+and push a tag such as `v0.1.0`. GitHub then puts it on PyPI once all checks have passed.
 
 `core/` started as part of bigclust-web, and has kept its history from there.
 
