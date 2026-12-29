@@ -163,6 +163,7 @@ pub unsafe extern "C" fn forces_at(f: *mut Forces, xy: *const f32, n: usize, out
     (*f).at(from_raw_parts(xy, 2 * n), from_raw_parts_mut(out, 4 * rows))
 }
 
+/// `start` is null, or has x and y of each point in turn, to start from.
 #[no_mangle]
 pub unsafe extern "C" fn umap_new(
     idx: *const u32,
@@ -175,6 +176,7 @@ pub unsafe extern "C" fn umap_new(
     epochs: u32,
     seed: u32,
     density: f32,
+    start: *const f32,
 ) -> *mut Umap {
     let p = Params {
         mix,
@@ -184,11 +186,13 @@ pub unsafe extern "C" fn umap_new(
         seed,
         density,
     };
-    Box::into_raw(Box::new(Umap::new(
+    let start = (!start.is_null()).then(|| from_raw_parts(start, 2 * n));
+    Box::into_raw(Box::new(Umap::start_at(
         from_raw_parts(idx, n * k),
         from_raw_parts(dist, n * k),
         k,
         &p,
+        start,
     )))
 }
 
